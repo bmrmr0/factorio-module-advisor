@@ -56,4 +56,4 @@ Zip the repository contents into a folder named `module-swap-advisor_<version>` 
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). This covers the code only. `thumbnail.png` is made from Factorio icons, which are © Wube Software and used under the Factorio terms for mods. Its text is set in Titillium Web (SIL Open Font License).
