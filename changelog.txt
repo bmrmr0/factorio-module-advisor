@@ -1,4 +1,11 @@
 ---------------------------------------------------------------------------------------------------
+Version: 1.5.0
+Date: 2026-12-06
+  Changes:
+    - While dragging the swap planner, only machines that would get a swap are outlined (green: to productivity, orange: to speed). Alt-drag outlines only pending requests that would be cancelled.
+  Bugfixes:
+    - Messages say "1 machine" / "1 module" instead of "1 machines" / "1 modules".
+---------------------------------------------------------------------------------------------------
 Version: 1.4.1
 Date: 2026-12-06
   Features:

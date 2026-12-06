@@ -1,5 +1,3 @@
-local TYPES = {"assembling-machine", "furnace", "mining-drill"}
-
 data:extend({
   {
     type = "selection-tool",
@@ -11,17 +9,18 @@ data:extend({
     stack_size = 1,
     flags = {"only-in-cursor", "not-stackable", "spawnable"},
     hidden = true,
+    -- the game's own highlighting can only filter by entity type, so the tool selects an area and
+    -- the mod outlines just the machines that would get a swap while you drag (pre-selection events)
+    send_pre_selection_events = true,
     select = {
       border_color = {r = 0.35, g = 1, b = 0.35},
       cursor_box_type = "entity",
-      mode = {"same-force", "entity-with-owner"},
-      entity_type_filters = TYPES,
+      mode = {"nothing"},
     },
     alt_select = {
       border_color = {r = 1, g = 0.4, b = 0.3},
       cursor_box_type = "not-allowed",
-      mode = {"same-force", "entity-with-owner"},
-      entity_type_filters = TYPES,
+      mode = {"nothing"},
     },
   },
   {

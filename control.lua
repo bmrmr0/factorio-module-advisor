@@ -404,6 +404,7 @@ local function update(record)
   if sig == record.sig and (sig == nil or (first and first.valid)) then return end
   destroy_renders(record)
   record.sig = sig
+  record.to_prod = result ~= nil and result.to_prod
   if sig then draw_badge(record, machine, result) end
 end
 
@@ -446,6 +447,7 @@ local function rescan()
   storage.ignored = storage.ignored or {}
   storage.replaced = nil
   storage.ignored_at = storage.ignored_at or {}
+  storage.outlines = storage.outlines or {}
   storage.cursor = storage.cursor or 1
   for _, surface in pairs(game.surfaces) do
     for _, entity in pairs(surface.find_entities_filtered{type = TYPES}) do track(entity) end
@@ -752,11 +754,82 @@ local function cancel_swaps(entities)
   return cancelled
 end
 
-script.on_event(defines.events.on_player_selected_area, function(event)
+--- the force's machines in a selected area (the tool itself selects no entities)
+local function machines_in(event, player)
+  return event.surface.find_entities_filtered{area = event.area, force = player.force, type = TYPES}
+end
+
+---------------------------------------------------------------- outlines while dragging the planner
+-- storage.outlines: player index -> {alt = bool, objects = {unit -> render object}}
+-- drag: machines with a swap to make (green: to productivity, orange: to speed)
+-- alt-drag: machines with a requested swap that would be cancelled (red)
+local CANCEL_COLOR = {r = 1, g = 0.4, b = 0.3}
+
+local function outline_color(record, alt)
+  if alt then return pending_proxy(record) and CANCEL_COLOR or nil end
+  if record.sig == nil or record.sig == "pending" then return nil end
+  return record.to_prod and TO_PROD_COLOR or TO_SPEED_COLOR
+end
+
+local function clear_outlines(index)
+  local mine = storage.outlines and storage.outlines[index]
+  if not mine then return end
+  for _, object in pairs(mine.objects) do
+    if object.valid then object.destroy() end
+  end
+  storage.outlines[index] = nil
+end
+
+local function show_outlines(event)
   if event.item ~= TOOL then return end
-  local machines, modules, busy = request_swaps(event.entities)
   local player = game.get_player(event.player_index)
   if not player then return end
+  local alt = event.selection_mode == defines.selection_mode.alt_select
+    or event.selection_mode == defines.selection_mode.alt_reverse_select
+  local mine = storage.outlines[event.player_index]
+  if mine and mine.alt ~= alt then
+    clear_outlines(event.player_index)
+    mine = nil
+  end
+  if not mine then
+    mine = {alt = alt, objects = {}}
+    storage.outlines[event.player_index] = mine
+  end
+  local objects, keep = mine.objects, {}
+  for _, entity in pairs(machines_in(event, player)) do
+    local record = entity.unit_number and storage.records[entity.unit_number]
+    local color = record and outline_color(record, alt)
+    if color then
+      keep[record.unit] = true
+      local object = objects[record.unit]
+      if not (object and object.valid) then
+        local box = entity.selection_box
+        objects[record.unit] = rendering.draw_rectangle{
+          color = color, width = 3, left_top = box.left_top, right_bottom = box.right_bottom,
+          surface = entity.surface, players = {player},
+        }
+      end
+    end
+  end
+  for unit, object in pairs(objects) do
+    if not keep[unit] then
+      if object.valid then object.destroy() end
+      objects[unit] = nil
+    end
+  end
+end
+
+script.on_event(defines.events.on_player_start_selected_area, show_outlines)
+script.on_event(defines.events.on_player_change_selected_area, show_outlines)
+script.on_event(defines.events.on_player_cancel_selected_area, function(event) clear_outlines(event.player_index) end)
+script.on_event(defines.events.on_player_cursor_stack_changed, function(event) clear_outlines(event.player_index) end)
+
+script.on_event(defines.events.on_player_selected_area, function(event)
+  if event.item ~= TOOL then return end
+  clear_outlines(event.player_index)
+  local player = game.get_player(event.player_index)
+  if not player then return end
+  local machines, modules, busy = request_swaps(machines_in(event, player))
   if machines > 0 then
     player.print({"msa.requested", machines, modules})
   elseif busy == 0 then
@@ -767,9 +840,10 @@ end)
 
 script.on_event(defines.events.on_player_alt_selected_area, function(event)
   if event.item ~= TOOL then return end
-  local cancelled = cancel_swaps(event.entities)
+  clear_outlines(event.player_index)
   local player = game.get_player(event.player_index)
-  if player then player.print({"msa.cancelled", cancelled}) end
+  if not player then return end
+  player.print({"msa.cancelled", cancel_swaps(machines_in(event, player))})
 end)
 
 ---------------------------------------------------------------- machine window panel
@@ -1016,6 +1090,19 @@ remote.add_interface(MOD, {
     return true
   end,
   tag_blueprint = function(target, mapping) return tag_blueprint(target, mapping) end,
+  -- for tests: what dragging the planner over `area` outlines (alt = alt-drag); returns {unit -> color}
+  preview_selection = function(player_index, surface, area, alt)
+    show_outlines{item = TOOL, player_index = player_index, surface = surface, area = area,
+      selection_mode = alt and defines.selection_mode.alt_select or defines.selection_mode.select}
+    local mine = storage.outlines[player_index]
+    local out = {}
+    for unit, object in pairs(mine and mine.objects or {}) do
+      local c = object.color
+      out[unit] = (c.g > 0.9 and "green") or (c.b < 0.25 and "orange") or "red"
+    end
+    return out
+  end,
+  clear_selection = function(player_index) clear_outlines(player_index) end,
   describe = function(entity)
     local record = track(entity)
     if not record then return nil end
