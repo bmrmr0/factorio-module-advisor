@@ -53,3 +53,7 @@ Other mods can call these on `remote.call("module-swap-advisor", …)`:
 ## Building
 
 Zip the repository contents into a folder named `module-swap-advisor_<version>` (the version from `info.json`). Put the zip in your Factorio `mods` folder.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
