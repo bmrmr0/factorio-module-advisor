@@ -6,5 +6,5 @@
   "author": "bmrmr0",
   "homepage": "https://github.com/bmrmr0/factorio-module-advisor",
   "dependencies": ["base >= 2.1"],
-  "description": "Marks machines that would make more items per second if some speed modules were swapped for productivity modules of the same tier and quality, or the other way round. Shows how many to swap and the gain, and comes with a planner that has construction robots make the swaps."
+  "description": "Shows which machines would produce more with a different mix of speed and productivity modules, and how many to swap."
 }
