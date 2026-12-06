@@ -94,7 +94,6 @@ local function machine_info(entity)
       family = family_of(proto),
       cats = proto.allowed_module_categories,
       effects = proto.allowed_effects,
-      top = proto.selection_box.left_top.y + 0.5, -- badge row, clear of the module icons alt mode draws at the bottom
     }
     machine_cache[entity.name] = info
   end
@@ -312,6 +311,8 @@ local function label(result)
   return table.concat(parts, "  ") .. string.format("  +%.0f%%", result.gain * 100)
 end
 
+local BADGE_MIN_SCALE = 0.5 -- smallest badge, for 1-tile machines
+local WHITE_SQUARE_SCALE = 3.2 -- utility/white_square is 10 px = 10/32 tile at scale 1
 local PENDING_COLOR = {r = 0.7, g = 0.7, b = 0.7}
 
 local function pending_proxy(record)
@@ -331,40 +332,50 @@ local function destroy_renders(record)
   record.renders = nil
 end
 
---- a dark badge at the top edge: "3× [module] +25%" per swap kind, or "swap requested"
+--- a dark badge at the top edge: "3× [module] +25%" per swap kind, or "swap requested".
+--- Narrow machines (crushers, modded 1-2 tile machines) get a smaller badge so neighbours don't overlap.
 local function draw_badge(record, machine, result)
   local entity = record.entity
   local objects = {}
   local common = {surface = entity.surface, forces = {entity.force}, only_in_alt_mode = cfg.alt_only}
-  local function at(dx, dy) return {entity = entity, offset = {dx, machine.top + dy}} end
-  local function add(kind, spec)
-    for k, v in pairs(common) do spec[k] = v end
-    table.insert(objects, rendering[kind](spec))
-  end
+  -- the placed box (rotation included): badge row 0.5 tiles below its top edge,
+  -- clear of the module icons alt mode draws at the bottom
+  local box, position = entity.selection_box, entity.position
+  local top = box.left_top.y - position.y + 0.5
+  local room = box.right_bottom.x - box.left_top.x - 0.15
   local width, color
   if result then
     width, color = #result.swaps * 1.45 + 1.4, result.to_prod and TO_PROD_COLOR or TO_SPEED_COLOR
   else
     width, color = 2.9, PENDING_COLOR
   end
+  local k = math.max(BADGE_MIN_SCALE, math.min(1, room / width))
+  local function at(dx, dy) return {entity = entity, offset = {dx * k, top + dy * k}} end
+  local function add(kind, spec)
+    for key, v in pairs(common) do spec[key] = v end
+    table.insert(objects, rendering[kind](spec))
+  end
   local half = width / 2
-  add("draw_rectangle", {color = BADGE_BACKGROUND, filled = true, left_top = at(-half, -0.36), right_bottom = at(half, 0.36)})
+  -- shapes and text always draw above every sprite, so the dark background is a sprite too:
+  -- a filled rectangle would cover the module icons
+  add("draw_sprite", {sprite = "utility/white_square", tint = BADGE_BACKGROUND, target = at(0, 0),
+    x_scale = width * k * WHITE_SQUARE_SCALE, y_scale = 0.72 * k * WHITE_SQUARE_SCALE, render_layer = "arrow"})
   add("draw_rectangle", {color = color, width = 2, left_top = at(-half, -0.36), right_bottom = at(half, 0.36)})
   if not result then
-    add("draw_text", {text = {"msa.pending"}, target = at(0, 0), color = color, scale = 1,
+    add("draw_text", {text = {"msa.pending"}, target = at(0, 0), color = color, scale = k,
       font = "default-bold", alignment = "center", vertical_alignment = "middle"})
   else
     local x = -half + 0.1
     for _, swap in pairs(result.swaps) do
-      add("draw_text", {text = swap.count .. "×", target = at(x + 0.3, 0), color = WHITE, scale = 1.1,
+      add("draw_text", {text = swap.count .. "×", target = at(x + 0.3, 0), color = WHITE, scale = 1.1 * k,
         font = "default-bold", alignment = "center", vertical_alignment = "middle"})
-      add("draw_sprite", {sprite = "item/" .. swap.to, target = at(x + 0.95, 0), x_scale = 0.55, y_scale = 0.55})
+      add("draw_sprite", {sprite = "item/" .. swap.to, target = at(x + 0.95, 0), x_scale = 0.55 * k, y_scale = 0.55 * k, render_layer = "cursor"})
       if swap.quality ~= "normal" then
-        add("draw_sprite", {sprite = "quality/" .. swap.quality, target = at(x + 0.75, 0.17), x_scale = 0.25, y_scale = 0.25})
+        add("draw_sprite", {sprite = "quality/" .. swap.quality, target = at(x + 0.75, 0.17), x_scale = 0.25 * k, y_scale = 0.25 * k, render_layer = "cursor"})
       end
       x = x + 1.45
     end
-    add("draw_text", {text = string.format("+%.0f%%", result.gain * 100), target = at(x + 0.6, 0), color = color, scale = 1.1,
+    add("draw_text", {text = string.format("+%.0f%%", result.gain * 100), target = at(x + 0.6, 0), color = color, scale = 1.1 * k,
       font = "default-bold", alignment = "center", vertical_alignment = "middle"})
   end
   record.renders = objects
@@ -630,6 +641,18 @@ local function on_touched(event)
 end
 -- on_gui_closed is registered with the machine window panel below
 script.on_event(defines.events.on_player_fast_transferred, on_touched)
+
+-- rotated or flipped: the badge is sized and placed from the machine's box, so draw it again
+local function on_turned(event)
+  local entity = event.entity
+  local record = entity and entity.valid and entity.unit_number and storage.records[entity.unit_number]
+  if not record then return end
+  record.sig = nil
+  destroy_renders(record)
+  queue(entity)
+end
+script.on_event(defines.events.on_player_rotated_entity, on_turned)
+script.on_event(defines.events.on_player_flipped_entity, on_turned)
 
 ---------------------------------------------------------------- swap planner (robots)
 
