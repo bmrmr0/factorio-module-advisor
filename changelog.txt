@@ -1,0 +1,11 @@
+---------------------------------------------------------------------------------------------------
+Version: 1.4.0
+Date: 2026-12-06
+  Features:
+    - First public release.
+    - Badge on machines that would gain from swapping speed and productivity modules of the same tier and quality.
+    - Side panel in the machine window with the exact swap, an inventory swap button and a robot request button.
+    - Swap planner shortcut: drag to have construction robots make the swaps, alt-drag to cancel.
+    - Ignore toggle per machine, kept through settings paste, copy-paste, blueprints, upgrades, clones and rebuilds.
+    - Settings to exclude whole machine types, including modded variants.
+    - Overclock modules count as speed modules.

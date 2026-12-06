@@ -1,0 +1,10 @@
+{
+  "name": "module-swap-advisor",
+  "version": "1.4.0",
+  "factorio_version": "2.1",
+  "title": "Module Swap Advisor",
+  "author": "bmrmr0",
+  "homepage": "https://github.com/bmrmr0/factorio-module-advisor",
+  "dependencies": ["base >= 2.1"],
+  "description": "Marks machines that would make more items per second if some speed modules were swapped for productivity modules of the same tier and quality, or the other way round. Shows how many to swap and the gain, and comes with a planner that has construction robots make the swaps."
+}
