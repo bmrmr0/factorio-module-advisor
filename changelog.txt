@@ -6,10 +6,7 @@ Date: 2026-12-07
     - Beacons get advice, only when every machine they reach would gain.
     - Suggests only modules you have made, at the qualities you made them in. Everything made before the mod was added counts.
     - "Request module swaps automatically" toggle in the machine and beacon window (off by default). Right-drag the swap planner to turn it on for an area, shift-right-drag to turn it off.
-    - New settings: compare modules of the same kind, only suggest modules you have made, quality of suggested modules (same or any), exclude beacons, and for automatic swaps the minimum gain, how long advice must hold and the wait between swaps of one machine.
-  Changes:
-    - The swap planner handles machines first, then beacons one at a time, counting the swaps already requested.
-    - Of equally good swaps, the one with the fewest modules is suggested.
+    - Settings for all of the above, and to exclude beacons.
   Bugfixes:
     - Productivity from beacons no longer counts for recipes that don't allow productivity.
 ---------------------------------------------------------------------------------------------------
@@ -18,7 +15,6 @@ Date: 2026-12-07
   Bugfixes:
     - Advice no longer flips back and forth after a swap.
     - Machines with a full output get no advice.
-    - Machines are measured only at full power.
     - New machines are measured for about 30 s before getting advice.
 ---------------------------------------------------------------------------------------------------
 Version: 1.6.0
@@ -28,7 +24,6 @@ Date: 2026-12-07
     - Almost idle machines get no advice.
     - Side panel shows how busy a machine is.
     - Swap planner warns about machines out of robot range and modules short in the network.
-    - Best swap found even with mixed module qualities.
   Bugfixes:
     - Fixed a possible multiplayer desync.
 ---------------------------------------------------------------------------------------------------
@@ -36,8 +31,6 @@ Version: 1.5.0
 Date: 2026-12-06
   Changes:
     - While dragging the swap planner, only machines that would get a swap are outlined (green: to productivity, orange: to speed). Alt-drag outlines only pending requests that would be cancelled.
-  Bugfixes:
-    - Messages say "1 machine" / "1 module" instead of "1 machines" / "1 modules".
 ---------------------------------------------------------------------------------------------------
 Version: 1.4.1
 Date: 2026-12-06
