@@ -22,6 +22,17 @@ data:extend({
       cursor_box_type = "not-allowed",
       mode = {"nothing"},
     },
+    -- right-drag / shift-right-drag: automatic swaps on / off
+    reverse_select = {
+      border_color = {r = 0.3, g = 0.6, b = 1},
+      cursor_box_type = "entity",
+      mode = {"nothing"},
+    },
+    alt_reverse_select = {
+      border_color = {r = 0.6, g = 0.6, b = 0.6},
+      cursor_box_type = "not-allowed",
+      mode = {"nothing"},
+    },
   },
   {
     type = "shortcut",

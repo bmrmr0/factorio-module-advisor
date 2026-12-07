@@ -1,4 +1,18 @@
 ---------------------------------------------------------------------------------------------------
+Version: 1.7.0
+Date: 2026-12-07
+  Features:
+    - Compares modules of the same kind too: speed 3 for an overclock module, or back when overclocks lose output.
+    - Beacons get advice, only when every machine they reach would gain.
+    - Suggests only modules you have made, at the qualities you made them in. Everything made before the mod was added counts.
+    - "Request module swaps automatically" toggle in the machine and beacon window (off by default). Right-drag the swap planner to turn it on for an area, shift-right-drag to turn it off.
+    - New settings: compare modules of the same kind, only suggest modules you have made, quality of suggested modules (same or any), exclude beacons, and for automatic swaps the minimum gain, how long advice must hold and the wait between swaps of one machine.
+  Changes:
+    - The swap planner handles machines first, then beacons one at a time, counting the swaps already requested.
+    - Of equally good swaps, the one with the fewest modules is suggested.
+  Bugfixes:
+    - Productivity from beacons no longer counts for recipes that don't allow productivity.
+---------------------------------------------------------------------------------------------------
 Version: 1.6.1
 Date: 2026-12-07
   Bugfixes:

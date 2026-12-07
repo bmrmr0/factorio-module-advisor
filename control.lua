@@ -1,17 +1,20 @@
 -- Module Swap Advisor
--- Marks crafting machines and mining drills that would make more items per second if some
--- speed-category modules were swapped for productivity-category modules (or the other way
--- round), keeping each module's quality. Output rate is taken as
+-- Marks crafting machines, mining drills and beacons that would make more items per second if
+-- some speed or productivity modules were swapped for other ones: speed for productivity (or the
+-- other way round), or for another module of the same kind (speed 3 for an overclock module).
+-- Only modules the force has made are suggested (see "modules made"). Output rate is taken as
 --   (1 + max(speed, -0.8)) * (1 + clamp(productivity + research, 0, recipe max))
 -- which is what the game uses; other effects (power, pollution, quality) are ignored.
 -- A machine that its inputs (or a full output) keep from working all the time can't use more
 -- speed: its output is capped at what it makes now, plus some headroom (see measure).
+-- A beacon gets advice only when every machine it reaches would make more.
 
 local MOD = "module-swap-advisor"
 local SPEED, PROD = "speed", "productivity"
-local OTHER = {[SPEED] = PROD, [PROD] = SPEED}
-local TYPES = {"assembling-machine", "furnace", "mining-drill"}
+local TYPES = {"assembling-machine", "furnace", "mining-drill", "beacon"}
+local CRAFTER = {["assembling-machine"] = true, ["furnace"] = true, ["mining-drill"] = true}
 local MIN_SPEED = -0.8
+local MADE_REFRESH = 600 -- ticks between two reads of the production statistics
 local TO_PROD_COLOR = {r = 0.35, g = 1, b = 0.35}
 local TO_SPEED_COLOR = {r = 1, g = 0.7, b = 0.2}
 local RESEARCH_REFRESH = 3600 -- ticks; research bonuses are also refreshed on research events
@@ -33,23 +36,33 @@ local function read_settings()
   cfg.min_gain = g["msa-min-gain"].value / 100
   cfg.pass_seconds = g["msa-pass-seconds"].value
   cfg.pref = {[SPEED] = g["msa-speed-module"].value, [PROD] = g["msa-prod-module"].value}
+  cfg.quality_any = g["msa-quality-mode"].value == "any"
+  cfg.same_kind = g["msa-same-kind"].value
+  cfg.made_only = g["msa-made-only"].value
+  cfg.auto_min_gain = g["msa-auto-min-gain"].value / 100
+  cfg.auto_steady = g["msa-auto-steady-seconds"].value
+  cfg.auto_cooldown = g["msa-auto-cooldown-seconds"].value
   cfg.exclude = {}
   for _, family in pairs(FAMILIES.list) do cfg.exclude[family] = g["msa-exclude-" .. family].value end
 end
 
 ---------------------------------------------------------------- caches (rebuilt on load)
 
-local modules        -- name -> {name, category, tier, spoils, primary_normal}; speed/productivity only
+local modules        -- name -> {name, category, tier, spoils}; speed/productivity only
 local by_category    -- category -> array of module records
+local qualities      -- quality names that aren't hidden, lowest level first
 local effect_cache   -- name .. "/" .. quality -> {speed, prod}
-local machine_cache  -- entity name -> {cats, effects, offset}
-local counterpart_cache
+local machine_cache  -- entity name -> {family, cats, effects}
+local candidate_cache -- force index .. "|" .. quality -> modules a swap can put in (see candidates)
 local recipe_cache   -- recipe name -> {name, max_prod, energy, cats, effects} or false
 -- research bonuses are cached in storage.research (force index -> recipe name -> bonus): they can
--- change without an event, so a cache outside storage could differ between players and desync
+-- change without an event, so a cache outside storage could differ between players and desync.
+-- candidate_cache only holds what storage.made, settings and prototypes give, and is dropped on
+-- every change to them, so it is the same for every player.
 
 local function reset_caches()
-  modules, by_category, effect_cache, machine_cache, counterpart_cache, recipe_cache = nil, nil, {}, {}, {}, {}
+  modules, by_category, qualities = nil, nil, nil
+  effect_cache, machine_cache, candidate_cache, recipe_cache = {}, {}, {}, {}
 end
 reset_caches()
 
@@ -59,16 +72,17 @@ local function catalogue()
   for name, item in pairs(prototypes.get_item_filtered{{filter = "type", type = "module"}}) do
     local list = by_category[item.category]
     if list and not item.hidden then
-      local effects = item.get_module_effects("normal") or {}
-      local record = {
-        name = name, category = item.category, tier = item.tier,
-        spoils = (item.get_spoil_ticks() or 0) > 0,
-        primary_normal = effects[item.category] or 0,
-      }
+      local record = {name = name, category = item.category, tier = item.tier, spoils = (item.get_spoil_ticks() or 0) > 0}
       modules[name] = record
       table.insert(list, record)
     end
   end
+  qualities = {}
+  for name, quality in pairs(prototypes.quality) do
+    if not quality.hidden then table.insert(qualities, {name = name, level = quality.level}) end
+  end
+  table.sort(qualities, function(a, b) return a.level < b.level end)
+  for i, quality in pairs(qualities) do qualities[i] = quality.name end
   return modules
 end
 
@@ -85,6 +99,7 @@ end
 
 local function family_of(proto)
   if proto.type == "mining-drill" then return "mining-drill" end
+  if proto.type == "beacon" then return "beacon" end
   local categories = {}
   for category in pairs(proto.crafting_categories or {}) do
     categories[(category:gsub("__.*$", ""):gsub("%-%d+$", ""))] = true
@@ -153,6 +168,7 @@ local function research_bonus(entity, recipe_name)
   return bonus
 end
 
+--- whether a module of `record`'s kind can go in `machine` (a machine or beacon) on `recipe`
 local function allowed(record, machine, recipe)
   local category = record.category
   if machine.cats and not machine.cats[category] then return false end
@@ -164,31 +180,112 @@ local function allowed(record, machine, recipe)
   return true
 end
 
---- the module of `category` to put in when taking out `removed` (both module records)
-local function counterpart(category, removed, present_best, entity_name, machine, recipe)
-  local present = present_best[category]
-  local key = table.concat({category, removed.name, present and present.name or "", entity_name, recipe and recipe.name or ""}, "|")
-  local cached = counterpart_cache[key]
-  if cached ~= nil then return cached or nil end
-  local pick
-  local pref = modules[cfg.pref[category]]
-  if pref and pref.category == category then
-    pick = pref
-  elseif present then
-    pick = present
-  else
-    for _, candidate in pairs(by_category[category]) do
-      if candidate.tier <= removed.tier and not candidate.spoils and allowed(candidate, machine, recipe) then
-        if not pick or candidate.primary_normal > pick.primary_normal
-            or (candidate.primary_normal == pick.primary_normal and candidate.tier > pick.tier) then
-          pick = candidate
+--- whether `effect` (speed or productivity) works on `machine` making `recipe`. The game lists
+--- beacon productivity in entity.effects even for a recipe that doesn't allow it, but doesn't apply it.
+local function effect_works(effect, machine, recipe)
+  if machine.effects and not machine.effects[effect] then return false end
+  if recipe and recipe.effects and not recipe.effects[effect] then return false end
+  return true
+end
+
+---------------------------------------------------------------- modules made
+-- storage.made: force index -> module name -> quality name -> true. A module counts as made once
+-- the force's production statistics (any surface, any way of making it) show it, or once it is
+-- seen in a module slot. The statistics keep all-time totals, so a save that had the mod added
+-- later gets everything it made before. Only modules made are suggested (setting msa-made-only).
+
+local function made_of(index)
+  local made = storage.made
+  if not made then
+    made = {}
+    storage.made = made
+  end
+  local mine = made[index]
+  if not mine then
+    mine = {}
+    made[index] = mine
+  end
+  return mine
+end
+
+--- remembers a module of `quality` as made by force `index`; true if it is new
+local function note_made(index, name, quality)
+  catalogue()
+  if not modules[name] then return false end
+  local mine = made_of(index)
+  local per_quality = mine[name]
+  if not per_quality then
+    per_quality = {}
+    mine[name] = per_quality
+  end
+  if per_quality[quality] then return false end
+  per_quality[quality] = true
+  candidate_cache = {}
+  return true
+end
+
+--- reads the force's production statistics for modules not known as made yet; true if any is new
+local function refresh_made(force)
+  catalogue()
+  local stats = {}
+  for _, surface in pairs(game.surfaces) do table.insert(stats, force.get_item_production_statistics(surface)) end
+  local mine, changed = made_of(force.index), false
+  for name in pairs(modules) do
+    for _, quality in pairs(qualities) do
+      if not (mine[name] and mine[name][quality]) then
+        for _, statistics in pairs(stats) do
+          if statistics.get_input_count{name = name, quality = quality} > 0 then
+            if note_made(force.index, name, quality) then changed = true end
+            break
+          end
         end
       end
     end
   end
-  if pick and not allowed(pick, machine, recipe) then pick = nil end
-  counterpart_cache[key] = pick or false
-  return pick
+  return changed
+end
+
+local function refresh_all_made()
+  for _, force in pairs(game.forces) do
+    if #force.players > 0 or force.name == "player" then refresh_made(force) end
+  end
+end
+
+--- whether `force` has the module (or, with msa-made-only off, can make it)
+local function available(force, name, quality)
+  local mine = storage.made and storage.made[force.index]
+  if mine and mine[name] and mine[name][quality] then return true end
+  if cfg.made_only then return false end
+  local recipe = force.recipes[name]
+  return recipe ~= nil and recipe.enabled and force.is_quality_unlocked(quality)
+end
+
+--- the modules a swap can put in place of a module of `quality`: {record, quality, speed, prod}...
+--- Same quality only, unless msa-quality-mode is "any". A module named in the preference settings
+--- is the only one of its kind (and counts as available at the same quality); modules that spoil
+--- are left out otherwise.
+local function candidates(force, quality)
+  local key = force.index .. "|" .. quality
+  local list = candidate_cache[key]
+  if list then return list end
+  catalogue()
+  list = {}
+  for _, category in pairs({SPEED, PROD}) do
+    local pref = modules[cfg.pref[category]]
+    if pref and pref.category ~= category then pref = nil end
+    for _, record in pairs(by_category[category]) do
+      if (pref and record == pref) or (not pref and not record.spoils) then
+        for _, q in pairs(cfg.quality_any and qualities or {quality}) do
+          if (pref and q == quality) or available(force, record.name, q) then
+            local speed, prod = effects_of(record.name, q)
+            table.insert(list, {record = record, quality = q, speed = speed, prod = prod})
+          end
+        end
+      end
+    end
+  end
+  candidate_cache[key] = list
+  return list
 end
 
 ---------------------------------------------------------------- analysis
@@ -205,11 +302,20 @@ local function recipe_name_of(entity)
   return nil
 end
 
---- productivity a crafting machine gets on `recipe` (modules, beacons, base effect, research), capped
+--- productivity a crafting machine gets on `recipe` (modules, beacons, base effect, research), capped.
+--- Module and beacon productivity only count when the machine and the recipe allow productivity.
 local function crafting_prod(entity, recipe)
   local effects = entity.effects or {}
-  local prod = (effects.productivity or 0) + research_bonus(entity, recipe.name)
+  local prod = effect_works(PROD, machine_info(entity), recipe) and effects.productivity or 0
+  prod = prod + research_bonus(entity, recipe.name)
   return math.max(0, math.min(prod, recipe.max_prod))
+end
+
+local function pending_proxy(record)
+  local proxy = storage.pending[record.unit]
+  if proxy and proxy.valid then return proxy end
+  storage.pending[record.unit] = nil
+  return nil
 end
 
 -- what a machine waits for when it isn't working: its ingredients, or room for its products
@@ -381,33 +487,10 @@ local function supply_share(record, entity)
   return capacity and record.supply / capacity or nil
 end
 
---- returns nil, or {swaps = {{from, to, quality, count}...}, gain = fraction, to_prod = bool}.
---- `record` (optional) supplies what holds the machine back; an unmeasured machine gets no advice.
-local function analyse(entity, machine, record)
-  if record and not record.measured then return nil end
-  local share = record and supply_share(record, entity)
-  if share and (share < IDLE or output_held(record)) then return nil end
-  local inventory = entity.get_module_inventory()
-  if not inventory then return nil end
-  local contents = inventory.get_contents()
-  if #contents == 0 then return nil end
-  catalogue()
-
-  -- group the speed / productivity modules
-  local groups, present_best = {}, {}
-  for _, stack in pairs(contents) do
-    local record_of = modules[stack.name]
-    if record_of then
-      table.insert(groups, {record = record_of, quality = stack.quality or "normal", count = stack.count})
-      local best = present_best[record_of.category]
-      if not best or record_of.tier > best.tier
-          or (record_of.tier == best.tier and record_of.primary_normal > best.primary_normal) then
-        present_best[record_of.category] = record_of
-      end
-    end
-  end
-  if #groups == 0 then return nil end
-
+--- what decides a crafting machine's (or drill's) items per second; nil if it has no recipe.
+---   speed, prod  its effects now (prod with research), counting only effects that work on it
+---   cap          the most crafts per second it gets to do, from its supply (nil: its speed decides)
+local function machine_model(entity, machine, record)
   local recipe, research, max_prod = nil, 0, math.huge
   if entity.type == "mining-drill" then
     research = research_bonus(entity, nil)
@@ -419,99 +502,288 @@ local function analyse(entity, machine, record)
     max_prod = recipe.max_prod
     research = research_bonus(entity, name)
   end
-
-  -- candidate swaps: each group can swap 0..count modules for the counterpart of the other category
-  local options = {}
-  for _, group in pairs(groups) do
-    local to = counterpart(OTHER[group.record.category], group.record, present_best, entity.name, machine, recipe)
-    if to then
-      local s_from, p_from = effects_of(group.record.name, group.quality)
-      local s_to, p_to = effects_of(to.name, group.quality)
-      table.insert(options, {group = group, to = to, ds = s_to - s_from, dp = p_to - p_from, x = 0})
-    end
-  end
-  if #options == 0 then return nil end
-
+  local speed_ok, prod_ok = effect_works(SPEED, machine, recipe), effect_works(PROD, machine, recipe)
   -- entity.effects is the machine's total (its modules, beacons, base effect); research comes on top.
   -- The reported speed is clamped at -80%; below that the real total is unknown and is taken as -80%.
   local effects = entity.effects or {}
-  local base_speed = effects.speed or 0
-  local base_prod = (effects.productivity or 0) + research
-
+  local speed = speed_ok and effects.speed or 0
+  local model = {recipe = recipe, speed = speed, prod = (prod_ok and effects.productivity or 0) + research,
+    max_prod = max_prod, speed_ok = speed_ok, prod_ok = prod_ok}
   -- a machine held back by its inputs (or its output) can't use more speed: crafts per second are
   -- capped at its supply, plus HEADROOM so that a swap to productivity doesn't make it the bottleneck
-  local cap
-  if share then cap = (1 + math.max(base_speed, MIN_SPEED)) * share * HEADROOM end
+  local share = record and supply_share(record, entity)
+  if share then model.cap = (1 + math.max(speed, MIN_SPEED)) * share * HEADROOM end
+  return model
+end
 
-  local function rate(speed, prod)
-    if speed < MIN_SPEED then speed = MIN_SPEED end
-    if prod < 0 then prod = 0 elseif prod > max_prod then prod = max_prod end
-    local crafts = 1 + speed
-    if cap and crafts > cap then crafts = cap end
-    return crafts * (1 + prod)
+--- speed and productivity after adding `ds` and `dp` (each only if it works on the machine)
+local function shifted(model, ds, dp)
+  local speed = model.speed + (model.speed_ok and ds or 0)
+  local prod = model.prod + (model.prod_ok and dp or 0)
+  return math.max(speed, MIN_SPEED), math.max(0, math.min(prod, model.max_prod))
+end
+
+--- items per second (relative) after adding `ds` speed and `dp` productivity
+local function model_rate(model, ds, dp)
+  local speed, prod = shifted(model, ds, dp)
+  local crafts = 1 + speed
+  if model.cap and crafts > model.cap then crafts = model.cap end
+  return crafts * (1 + prod)
+end
+
+--- the speed / productivity module stacks in the entity's module slots: {record, quality, count}...
+--- (nil without module slots). Every module seen counts as made by the entity's force.
+local function module_groups(entity)
+  local inventory = entity.get_module_inventory()
+  if not inventory then return nil end
+  catalogue()
+  local groups = {}
+  for _, stack in pairs(inventory.get_contents()) do
+    local record = modules[stack.name]
+    if record then
+      local quality = stack.quality or "normal"
+      note_made(entity.force_index, stack.name, quality)
+      table.insert(groups, {record = record, quality = quality, count = stack.count})
+    end
   end
+  return groups
+end
 
-  local current = rate(base_speed, base_prod)
-  if current <= 0 then return nil end
-  local best = current
-  -- try every combination (usually a few groups of a few modules each); a tie keeps the
-  -- combination found first, the one with the fewest swaps in the first groups
-  local n, x, combinations = #options, {}, 1
-  for _, option in pairs(options) do combinations = combinations * (option.group.count + 1) end
-  if combinations > 4096 then -- huge modded machines: one group at a time
+--- what each group can be swapped for: {group, to, to_quality, ds, dp, x = 0}... Only modules the
+--- force has (see candidates) that `fits` lets in, and only those no other one beats on both speed
+--- and productivity (more of either never lowers the output).
+local function swap_options(entity, groups, fits)
+  local options = {}
+  for _, group in pairs(groups) do
+    local s_from, p_from = effects_of(group.record.name, group.quality)
+    local found = {}
+    for _, candidate in pairs(candidates(entity.force, group.quality)) do
+      if not (candidate.record == group.record and candidate.quality == group.quality)
+          and (cfg.same_kind or candidate.record.category ~= group.record.category) and fits(candidate.record) then
+        local ds, dp = candidate.speed - s_from, candidate.prod - p_from
+        if ds > 1e-9 or dp > 1e-9 then
+          table.insert(found, {group = group, to = candidate.record.name, to_quality = candidate.quality, ds = ds, dp = dp, x = 0})
+        end
+      end
+    end
+    for i, a in pairs(found) do
+      local beaten = false
+      for j, b in pairs(found) do
+        if i ~= j and b.ds >= a.ds - 1e-9 and b.dp >= a.dp - 1e-9
+            and (b.ds > a.ds + 1e-9 or b.dp > a.dp + 1e-9 or j < i) then
+          beaten = true
+          break
+        end
+      end
+      if not beaten then table.insert(options, a) end
+    end
+  end
+  return options
+end
+
+--- sets option.x (modules to swap) to the counts that raise evaluate(ds, dp) most above 0, its
+--- value now; returns that value. Every combination is tried (usually a few groups of a few modules
+--- each). Of equal ones the one with the fewest swaps wins ("overclock → speed 3" rather than
+--- "overclock → productivity 3, productivity 3 → speed 3"), then the one found first.
+local function search(options, evaluate)
+  local best, best_swaps, n = 0, 0, #options
+  if n == 0 then return best end
+  local left, per_group = {}, {}
+  for _, option in pairs(options) do
+    left[option.group] = option.group.count
+    per_group[option.group] = (per_group[option.group] or 0) + 1
+  end
+  local combinations = 1
+  for group, k in pairs(per_group) do
+    for i = 1, k do combinations = combinations * (group.count + i) / i end -- C(count + k, k)
+  end
+  local function better(value, swaps)
+    if value > best + 1e-9 then return true end
+    return value > best - 1e-9 and best > 0 and swaps < best_swaps
+  end
+  if combinations > 4096 then -- huge modded machines: one option at a time
     for _ = 1, 8 do
       local changed = false
       for index, option in pairs(options) do
-        for k = 0, option.group.count do
-          local s, p = base_speed, base_prod
+        local used = 0
+        for j, other in pairs(options) do
+          if j ~= index and other.group == option.group then used = used + other.x end
+        end
+        for k = 0, option.group.count - used do
+          local ds, dp = 0, 0
           for j, other in pairs(options) do
             local count = j == index and k or other.x
-            s, p = s + count * other.ds, p + count * other.dp
+            ds, dp = ds + count * other.ds, dp + count * other.dp
           end
-          local value = rate(s, p)
-          if value > best * (1 + 1e-9) then best, option.x, changed = value, k, true end
+          local value = evaluate(ds, dp)
+          local swaps = k
+          for j, other in pairs(options) do if j ~= index then swaps = swaps + other.x end end
+          if better(value, swaps) then best, best_swaps, option.x, changed = value, swaps, k, true end
         end
       end
       if not changed then break end
     end
-    n = 0
+    return best
   end
-  local function search(i, s, p)
-    if n == 0 then return end
+  local x = {}
+  local function go(i, ds, dp, swaps)
     if i > n then
-      local value = rate(s, p)
-      if value > best * (1 + 1e-9) then
-        best = value
+      local value = evaluate(ds, dp)
+      if better(value, swaps) then
+        best, best_swaps = value, swaps
         for j = 1, n do options[j].x = x[j] end
       end
       return
     end
     local option = options[i]
-    for k = 0, option.group.count do
+    local room = left[option.group]
+    for k = 0, room do
       x[i] = k
-      search(i + 1, s + k * option.ds, p + k * option.dp)
+      left[option.group] = room - k
+      go(i + 1, ds + k * option.ds, dp + k * option.dp, swaps + k)
     end
+    left[option.group] = room
   end
-  search(1, base_speed, base_prod)
+  go(1, 0, 0, 0)
+  return best
+end
 
-  local gain = best / current - 1
-  if gain <= 0 then return nil end
-  local swaps, net_prod = {}, 0
-  local new_speed, new_prod = base_speed, base_prod
+--- the swaps the search chose: {from, from_quality, to, to_quality, count}..., and their total
+--- change of speed and productivity per module slot
+local function chosen_swaps(options)
+  local swaps, ds, dp = {}, 0, 0
   for _, option in pairs(options) do
-    new_speed, new_prod = new_speed + option.x * option.ds, new_prod + option.x * option.dp
     if option.x > 0 then
-      table.insert(swaps, {from = option.group.record.name, to = option.to.name, quality = option.group.quality, count = option.x})
-      net_prod = net_prod + option.x * option.dp
+      table.insert(swaps, {from = option.group.record.name, from_quality = option.group.quality,
+        to = option.to, to_quality = option.to_quality, count = option.x})
+      ds, dp = ds + option.x * option.ds, dp + option.x * option.dp
     end
   end
-  table.sort(swaps, function(a, b) return a.from .. a.quality < b.from .. b.quality end)
-  local function clamp_prod(prod) return math.max(0, math.min(prod, max_prod)) end
-  return {
-    swaps = swaps, gain = gain, to_prod = net_prod > 0,
-    speed = math.max(base_speed, MIN_SPEED), prod = clamp_prod(base_prod),
-    new_speed = math.max(new_speed, MIN_SPEED), new_prod = clamp_prod(new_prod),
-  }
+  local function key(swap) return swap.from .. "/" .. swap.from_quality .. ">" .. swap.to .. "/" .. swap.to_quality end
+  table.sort(swaps, function(a, b) return key(a) < key(b) end)
+  return swaps, ds, dp
+end
+
+--- a swap that lowers speed trades it for productivity (green badge); one that raises it is orange
+local function trades_speed(ds, dp) return ds < -1e-9 or (math.abs(ds) <= 1e-9 and dp > 0) end
+
+--- returns nil, or {swaps = {{from, from_quality, to, to_quality, count}...}, gain = fraction,
+--- to_prod = bool, speed, prod, new_speed, new_prod}. `record` (optional) supplies what holds the
+--- machine back; an unmeasured machine gets no advice.
+local function analyse(entity, machine, record)
+  if record and not record.measured then return nil end
+  local share = record and supply_share(record, entity)
+  if share and (share < IDLE or output_held(record)) then return nil end
+  local groups = module_groups(entity)
+  if not groups or #groups == 0 then return nil end
+  -- a swap requested in one of its beacons changes this machine's numbers: wait for it
+  for _, beacon in pairs(entity.get_beacons() or {}) do
+    local beacon_record = beacon.unit_number and storage.records[beacon.unit_number]
+    if beacon_record and pending_proxy(beacon_record) then return nil end
+  end
+  local model = machine_model(entity, machine, record)
+  if not model then return nil end
+  local current = model_rate(model, 0, 0)
+  if current <= 0 then return nil end
+  local options = swap_options(entity, groups, function(module) return allowed(module, machine, model.recipe) end)
+  local gain = search(options, function(ds, dp) return model_rate(model, ds, dp) / current - 1 end)
+  if gain <= 0 then return nil end
+  local swaps, ds, dp = chosen_swaps(options)
+  local speed, prod = shifted(model, 0, 0)
+  local new_speed, new_prod = shifted(model, ds, dp)
+  return {swaps = swaps, gain = gain, to_prod = trades_speed(ds, dp), ds = ds, dp = dp,
+    speed = speed, prod = prod, new_speed = new_speed, new_prod = new_prod}
+end
+
+--- returns nil and a reason, or {swaps, gain = the smallest gain of the machines it reaches,
+--- average, machines = how many it reaches, to_prod, beacon = true, reach = unit -> share of a
+--- module's effect each machine gets}. A beacon gets advice only when every machine it reaches
+--- would make more items per second. Reasons for none:
+---   "none" reaches no machine, "untracked" reaches something the advisor doesn't check (a lab),
+---   "pending" a machine it reaches, or another beacon reaching one of them, has a swap requested,
+---   "measuring" a machine it reaches isn't measured yet, "held" one is almost idle, has its output
+---   backed up or has no recipe, "optimal" no swap helps all.
+--- Beacons that reach the same machine would each count on the others staying as they are, so only
+--- one of them changes at a time. `plan` (the swap planner) lifts that within one drag: plan.fresh
+--- holds the units requested in this drag, plan.extra (unit -> {ds, dp}) what those requests
+--- change for each machine, which is counted in.
+local function analyse_beacon(entity, record, plan)
+  local fresh = plan and plan.fresh or {}
+  local extra = plan and plan.extra or {}
+  local groups = module_groups(entity)
+  if not groups or #groups == 0 then return nil, nil end
+  local receivers = entity.get_beacon_effect_receivers()
+  if #receivers == 0 then return nil, "none" end
+  -- what a module in this beacon gives a machine: its effect × the beacon's distribution
+  -- effectivity (higher with quality) × the profile for the number of beacons reaching the machine
+  local proto = entity.prototype
+  local effectivity = proto.distribution_effectivity
+    + (proto.distribution_effectivity_bonus_per_quality_level or 0) * entity.quality.level
+  local profile = proto.profile or {}
+  local same_type = proto.beacon_counter == "same_type"
+  local models, waiting = {}, nil
+  for _, receiver in pairs(receivers) do
+    local r = CRAFTER[receiver.type] and receiver.unit_number and storage.records[receiver.unit_number]
+    if not r then return nil, "untracked" end
+    if pending_proxy(r) and not fresh[r.unit] then return nil, "pending" end
+    for _, other in pairs(receiver.get_beacons()) do
+      local other_record = other ~= entity and other.unit_number and storage.records[other.unit_number]
+      if other_record and pending_proxy(other_record) and not fresh[other_record.unit] then return nil, "pending" end
+    end
+    if not r.measured then
+      waiting = "measuring"
+    else
+      local share = supply_share(r, receiver)
+      local model = machine_model(receiver, machine_info(receiver), r)
+      if (share and (share < IDLE or output_held(r))) or not model or model_rate(model, 0, 0) <= 0 then
+        waiting = waiting or "held"
+      else
+        local count = 0
+        for _, beacon in pairs(receiver.get_beacons()) do
+          if not same_type or beacon.name == entity.name then count = count + 1 end
+        end
+        model.reach = effectivity * (#profile > 0 and profile[math.min(math.max(count, 1), #profile)] or 1)
+        model.unit = r.unit
+        local planned = extra[r.unit]
+        if planned then
+          model.speed = model.speed + (model.speed_ok and planned.ds or 0)
+          model.prod = model.prod + (model.prod_ok and planned.dp or 0)
+        end
+        model.current = model_rate(model, 0, 0)
+        if model.current <= 0 then
+          waiting = waiting or "held"
+        else
+          table.insert(models, model)
+        end
+      end
+    end
+  end
+  if waiting then return nil, waiting end
+  local beacon = machine_info(entity)
+  local options = swap_options(entity, groups, function(module) return allowed(module, beacon, nil) end)
+  local function gains(ds, dp)
+    local worst, sum = nil, 0
+    for _, model in pairs(models) do
+      local gain = model_rate(model, ds * model.reach, dp * model.reach) / model.current - 1
+      if not worst or gain < worst then worst = gain end
+      sum = sum + gain
+    end
+    return worst, sum / #models
+  end
+  local gain = search(options, function(ds, dp) return (gains(ds, dp)) end)
+  if gain <= 0 then return nil, "optimal" end
+  local swaps, ds, dp = chosen_swaps(options)
+  local _, average = gains(ds, dp)
+  local reach = {}
+  for _, model in pairs(models) do reach[model.unit] = model.reach end
+  return {swaps = swaps, gain = gain, average = average, machines = #models, to_prod = trades_speed(ds, dp),
+    ds = ds, dp = dp, reach = reach, beacon = true}
+end
+
+--- the advice for a tracked machine or beacon (beacons also give the reason when there is none)
+local function advise(entity, machine, record, plan)
+  if entity.type == "beacon" then return analyse_beacon(entity, record, plan) end
+  return analyse(entity, machine, record)
 end
 
 ---------------------------------------------------------------- overlay
@@ -520,7 +792,7 @@ local function label(result)
   local parts = {}
   for _, swap in pairs(result.swaps) do
     table.insert(parts, string.format("%d× [item=%s,quality=%s]→[item=%s,quality=%s]",
-      swap.count, swap.from, swap.quality, swap.to, swap.quality))
+      swap.count, swap.from, swap.from_quality, swap.to, swap.to_quality))
   end
   return table.concat(parts, "  ") .. string.format("  +%.0f%%", result.gain * 100)
 end
@@ -528,13 +800,6 @@ end
 local BADGE_MIN_SCALE = 0.5 -- smallest badge, for 1-tile machines
 local WHITE_SQUARE_SCALE = 3.2 -- utility/white_square is 10 px = 10/32 tile at scale 1
 local PENDING_COLOR = {r = 0.7, g = 0.7, b = 0.7}
-
-local function pending_proxy(record)
-  local proxy = storage.pending[record.unit]
-  if proxy and proxy.valid then return proxy end
-  storage.pending[record.unit] = nil
-  return nil
-end
 
 local BADGE_BACKGROUND = {r = 0, g = 0, b = 0, a = 0.8}
 local WHITE = {r = 1, g = 1, b = 1}
@@ -584,8 +849,8 @@ local function draw_badge(record, machine, result)
       add("draw_text", {text = swap.count .. "×", target = at(x + 0.3, 0), color = WHITE, scale = 1.1 * k,
         font = "default-bold", alignment = "center", vertical_alignment = "middle"})
       add("draw_sprite", {sprite = "item/" .. swap.to, target = at(x + 0.95, 0), x_scale = 0.55 * k, y_scale = 0.55 * k, render_layer = "cursor"})
-      if swap.quality ~= "normal" then
-        add("draw_sprite", {sprite = "quality/" .. swap.quality, target = at(x + 0.75, 0.17), x_scale = 0.25 * k, y_scale = 0.25 * k, render_layer = "cursor"})
+      if swap.to_quality ~= "normal" then
+        add("draw_sprite", {sprite = "quality/" .. swap.to_quality, target = at(x + 0.75, 0.17), x_scale = 0.25 * k, y_scale = 0.25 * k, render_layer = "cursor"})
       end
       x = x + 1.45
     end
@@ -602,18 +867,26 @@ local function skip_reason(record, machine)
   return nil
 end
 
+local auto_request -- set below the swap planner: requests the swap of an automatic machine
+
 local function update(record)
   local entity = record.entity
   local machine = machine_info(entity)
   local sig, result
+  -- machines are measured even when ignored or excluded: beacons that reach them need to know
+  if entity.type ~= "beacon" then measure(record, entity) end
   if skip_reason(record, machine) then
     sig = nil
   elseif pending_proxy(record) then
     sig = "pending"
   else
-    measure(record, entity)
-    result = analyse(entity, machine, record)
+    result = advise(entity, machine, record)
     if result and result.gain >= cfg.min_gain then sig = label(result) else result = nil end
+  end
+  if result and storage.auto[record.unit] then
+    if auto_request(record, result) then return end -- requested: that drew the "swap requested" badge
+  else
+    record.auto_key, record.auto_note = nil, nil
   end
   local first = record.renders and record.renders[1]
   if sig == record.sig and (sig == nil or (first and first.valid)) then return end
@@ -662,8 +935,11 @@ local function rescan()
   storage.ignored = storage.ignored or {}
   storage.replaced = nil
   storage.ignored_at = storage.ignored_at or {}
+  storage.auto = storage.auto or {}
+  storage.auto_at = storage.auto_at or {}
   storage.outlines = storage.outlines or {}
   storage.research = storage.research or {}
+  storage.made = storage.made or {}
   storage.cursor = storage.cursor or 1
   for _, surface in pairs(game.surfaces) do
     for _, entity in pairs(surface.find_entities_filtered{type = TYPES}) do track(entity) end
@@ -688,6 +964,7 @@ end
 script.on_init(function()
   read_settings()
   rescan()
+  refresh_all_made() -- the mod added to a save: everything made before counts
 end)
 
 script.on_load(read_settings)
@@ -697,13 +974,22 @@ script.on_configuration_changed(function()
   reset_caches()
   storage.research = {}
   rescan()
+  refresh_all_made() -- first run of 1.7.0 on a save: everything made before counts
   redraw_all()
+end)
+
+-- modules made: the production statistics now and then, hand crafting right away
+script.on_nth_tick(MADE_REFRESH, refresh_all_made)
+script.on_event(defines.events.on_player_crafted_item, function(event)
+  local stack = event.item_stack
+  local player = game.get_player(event.player_index)
+  if player and stack and stack.valid_for_read then note_made(player.force_index, stack.name, stack.quality.name) end
 end)
 
 script.on_event(defines.events.on_runtime_mod_setting_changed, function(event)
   if event.setting:sub(1, 4) == "msa-" then
     read_settings()
-    counterpart_cache = {}
+    candidate_cache = {}
     redraw_all()
   end
 end)
@@ -714,70 +1000,76 @@ script.on_event(defines.events.on_research_reversed, forget_research)
 script.on_event(defines.events.on_technology_effects_reset, forget_research)
 script.on_nth_tick(RESEARCH_REFRESH, forget_research)
 
--- the ignore toggle travels with the machine:
+-- the ignore toggle and the automatic swaps toggle travel with the machine (or beacon):
 --   blueprints / copy-paste: a tag on the blueprint entity, read back from the ghost's tags when built
---   fast-replace / upgrades:  built where an ignored machine stood that is gone now
+--   fast-replace / upgrades:  built where a flagged machine stood that is gone now
 --                             (not when that one was mined by hand or by robots in an earlier tick)
 --   destroyed:                the rebuild ghost gets the tag
 --   cloned:                   copied from the source
-local TAG = "msa_ignored"
+-- storage[flag.store]: unit -> true; storage[flag.at]: spot -> unit of the flagged machine there
+local FLAGS = {
+  ignored = {store = "ignored", at = "ignored_at", tag = "msa_ignored"},
+  auto = {store = "auto", at = "auto_at", tag = "msa_auto"},
+}
 local IS_MACHINE = {}
 for _, type in pairs(TYPES) do IS_MACHINE[type] = true end
 
---- ignore flag of a machine or a machine ghost
-local function flag_of(entity)
+--- a flag ("ignored" or "auto") of a machine or a machine ghost
+local function flag_of(entity, name)
+  local flag = FLAGS[name]
   if entity.type == "entity-ghost" then
     local tags = entity.tags
-    return tags ~= nil and tags[TAG] == true
+    return tags ~= nil and tags[flag.tag] == true
   end
-  return entity.unit_number ~= nil and storage.ignored[entity.unit_number] == true
+  return entity.unit_number ~= nil and storage[flag.store][entity.unit_number] == true
 end
 
---- sets the flag and remembers where the machine stands (for replacements)
-local function mark_ignored(record, ignored)
+--- sets a flag and remembers where the machine stands (for replacements)
+local function mark_flag(record, name, on)
+  local flag = FLAGS[name]
   local key = record.spot
   if not key and record.entity.valid then key = spot(record.entity); record.spot = key end
-  if ignored then
-    storage.ignored[record.unit] = true
-    if key then storage.ignored_at[key] = record.unit end
+  local store, at = storage[flag.store], storage[flag.at]
+  if on then
+    store[record.unit] = true
+    if key then at[key] = record.unit end
   else
-    storage.ignored[record.unit] = nil
-    if key and storage.ignored_at[key] == record.unit then storage.ignored_at[key] = nil end
+    store[record.unit] = nil
+    if key and at[key] == record.unit then at[key] = nil end
   end
 end
 
-local function tag_ghost(ghost, ignored)
+local function tag_ghost(ghost, name, on)
   local tags = ghost.tags or {}
-  tags[TAG] = ignored and true or nil
+  tags[FLAGS[name].tag] = on and true or nil
   ghost.tags = tags
 end
 
--- built: machines are tracked and checked next tick; beacons re-check what they reach
+-- built: machines and beacons are tracked and checked next tick; beacons also re-check what they reach
 local built_filters = {{filter = "type", type = "beacon"}}
 for _, type in pairs(TYPES) do table.insert(built_filters, {filter = "type", type = type}) end
 local function on_built(event)
   local entity = event.entity or event.destination
   if not (entity and entity.valid) then return end
-  if entity.type == "beacon" then
-    queue_receivers(entity)
-    return
-  end
+  if entity.type == "beacon" then queue_receivers(entity) end
   local record = track(entity)
   if not record then return end
-  local inherit = event.tags ~= nil and event.tags[TAG] == true
   local source = event.source
-  if source and source.valid and flag_of(source) then inherit = true end
   local key = spot(entity)
-  local unit = storage.ignored_at[key]
-  if unit and unit ~= record.unit then
-    local old = storage.records[unit]
-    if old and not old.entity.valid then
-      if not old.mined or old.mined == game.tick then inherit = true end
-    else
-      storage.ignored_at[key] = nil -- stale
+  for name, flag in pairs(FLAGS) do
+    local inherit = event.tags ~= nil and event.tags[flag.tag] == true
+    if source and source.valid and flag_of(source, name) then inherit = true end
+    local unit = storage[flag.at][key]
+    if unit and unit ~= record.unit then
+      local old = storage.records[unit]
+      if old and not old.entity.valid then
+        if not old.mined or old.mined == game.tick then inherit = true end
+      else
+        storage[flag.at][key] = nil -- stale
+      end
     end
+    if inherit then mark_flag(record, name, true) end
   end
-  if inherit then mark_ignored(record, true) end
   queue(entity)
 end
 for _, id in pairs({
@@ -789,7 +1081,7 @@ for _, id in pairs({
 end
 
 -- removed: a beacon's receivers are re-checked once it is gone (next tick);
--- an ignored machine being mined leaves its spot behind for a replacement built this tick
+-- a flagged machine being mined leaves its spot behind for a replacement built this tick
 local MINED = {
   [defines.events.on_pre_player_mined_item] = true,
   [defines.events.on_robot_pre_mined] = true,
@@ -815,17 +1107,22 @@ end
 
 script.on_event(defines.events.on_post_entity_died, function(event)
   local ghost = event.ghost
-  if ghost and ghost.valid and event.unit_number and storage.ignored[event.unit_number] then
-    tag_ghost(ghost, true)
+  if not (ghost and ghost.valid and event.unit_number) then return end
+  for name, flag in pairs(FLAGS) do
+    if storage[flag.store][event.unit_number] then tag_ghost(ghost, name, true) end
   end
 end)
 
---- marks the blueprint entities that come from ignored machines
+--- marks the blueprint entities that come from ignored (or automatic) machines; returns how many
 local function tag_blueprint(target, mapping)
   local tagged = 0
   for index, entity in pairs(mapping) do
-    if entity.valid and IS_MACHINE[entity.type] and flag_of(entity) then
-      if pcall(target.set_blueprint_entity_tag, index, TAG, true) then tagged = tagged + 1 end
+    if entity.valid and IS_MACHINE[entity.type] then
+      local any = false
+      for name, flag in pairs(FLAGS) do
+        if flag_of(entity, name) and pcall(target.set_blueprint_entity_tag, index, flag.tag, true) then any = true end
+      end
+      if any then tagged = tagged + 1 end
     end
   end
   return tagged
@@ -847,7 +1144,7 @@ end
 
 -- new blueprint, Ctrl+C, Ctrl+X
 script.on_event(defines.events.on_player_setup_blueprint, function(event)
-  if not next(storage.ignored) then return end
+  if not next(storage.ignored) and not next(storage.auto) then return end
   local mapping = event.mapping
   mapping = mapping and mapping.valid and mapping.get()
   if not mapping or not next(mapping) then return end
@@ -855,11 +1152,16 @@ script.on_event(defines.events.on_player_setup_blueprint, function(event)
   if target then tag_blueprint(target, mapping) end
 end)
 
--- modules moved by hand: the machine (or the beacon's receivers) right away
+-- modules moved by hand: the machine and its beacons (or the beacon and what it reaches) right away
 local function on_touched(event)
   local entity = event.entity
   if not (entity and entity.valid) then return end
-  if entity.type == "beacon" then queue_receivers(entity) else queue(entity) end
+  queue(entity)
+  if entity.type == "beacon" then
+    queue_receivers(entity)
+  elseif CRAFTER[entity.type] then
+    for _, beacon in pairs(entity.get_beacons() or {}) do queue(beacon) end
+  end
 end
 -- on_gui_closed is registered with the machine window panel below
 script.on_event(defines.events.on_player_fast_transferred, on_touched)
@@ -879,7 +1181,7 @@ script.on_event(defines.events.on_player_flipped_entity, on_turned)
 ---------------------------------------------------------------- swap planner (robots)
 
 local TOOL = "msa-swap-planner"
-local MODULE_INVENTORY = {["mining-drill"] = defines.inventory.mining_drill_modules}
+local MODULE_INVENTORY = {["mining-drill"] = defines.inventory.mining_drill_modules, ["beacon"] = defines.inventory.beacon_modules}
 
 --- insert / removal plans that make the swaps `result` lists, slot by slot
 local function plans(entity, result)
@@ -893,7 +1195,7 @@ local function plans(entity, result)
     for slot = 1, #inventory do
       if left == 0 then break end
       local stack = inventory[slot]
-      if not used[slot] and stack.valid_for_read and stack.name == swap.from and stack.quality.name == swap.quality then
+      if not used[slot] and stack.valid_for_read and stack.name == swap.from and stack.quality.name == swap.from_quality then
         used[slot] = true
         left = left - 1
         local position = {inventory = inventory_id, stack = slot - 1, count = 1}
@@ -903,8 +1205,8 @@ local function plans(entity, result)
     end
     if #removal_positions > 0 then
       moved = moved + #removal_positions
-      table.insert(removals, {id = {name = swap.from, quality = swap.quality}, items = {in_inventory = removal_positions}})
-      table.insert(inserts, {id = {name = swap.to, quality = swap.quality}, items = {in_inventory = insert_positions}})
+      table.insert(removals, {id = {name = swap.from, quality = swap.from_quality}, items = {in_inventory = removal_positions}})
+      table.insert(inserts, {id = {name = swap.to, quality = swap.to_quality}, items = {in_inventory = insert_positions}})
     end
   end
   return inserts, removals, moved
@@ -970,10 +1272,29 @@ end
 local function request_swaps(entities)
   local machines, modules, busy = 0, 0, 0
   local supply = {unreached = 0, wanted = {}}
+  -- machines first, then beacons one by one, each counting what the requests before it change
+  local order = {}
   for _, entity in pairs(entities) do
+    if entity.valid and entity.unit_number then table.insert(order, entity) end
+  end
+  table.sort(order, function(a, b)
+    local a_beacon, b_beacon = a.type == "beacon", b.type == "beacon"
+    if a_beacon ~= b_beacon then return b_beacon end
+    return a.unit_number < b.unit_number
+  end)
+  local plan = {fresh = {}, extra = {}}
+  local function add_extra(unit, ds, dp)
+    local planned = plan.extra[unit]
+    if not planned then
+      planned = {ds = 0, dp = 0}
+      plan.extra[unit] = planned
+    end
+    planned.ds, planned.dp = planned.ds + ds, planned.dp + dp
+  end
+  for _, entity in pairs(order) do
     local record = track(entity)
     if record and not pending_proxy(record) and not skip_reason(record, machine_info(entity)) then
-      local result = analyse(entity, machine_info(entity), record)
+      local result = advise(entity, machine_info(entity), record, plan)
       if result and result.gain >= cfg.min_gain then
         if entity.item_request_proxy then
           busy = busy + 1
@@ -990,6 +1311,12 @@ local function request_swaps(entities)
             }
             if proxy then
               storage.pending[record.unit] = proxy
+              plan.fresh[record.unit] = true
+              if result.reach then
+                for unit, reach in pairs(result.reach) do add_extra(unit, result.ds * reach, result.dp * reach) end
+              else
+                add_extra(record.unit, result.ds, result.dp)
+              end
               machines, modules = machines + 1, modules + moved
               note_supply(supply, entity, inserts)
               update(record)
@@ -1004,7 +1331,7 @@ end
 
 --- ignoring a machine also drops a swap the planner requested for it
 local function set_ignored(record, ignored)
-  mark_ignored(record, ignored)
+  mark_flag(record, "ignored", ignored)
   if ignored then
     local proxy = pending_proxy(record)
     if proxy then
@@ -1013,6 +1340,65 @@ local function set_ignored(record, ignored)
     end
   end
   update(record)
+end
+
+--- Automatic swaps (per machine or beacon, panel toggle or planner right-drag): the advice is
+--- requested like the planner does, once it has stayed the same for msa-auto-steady-seconds, gains
+--- at least msa-auto-min-gain, the last automatic swap here is msa-auto-cooldown-seconds ago, and
+--- construction robots reach it from a logistic network that has the new modules. Otherwise
+--- record.auto_note says what it waits for: "steady", "gain", "cooldown", "unreached", "short", "busy".
+auto_request = function(record, result)
+  local tick = game.tick
+  local parts = {}
+  for _, swap in pairs(result.swaps) do
+    table.insert(parts, swap.count .. swap.from .. swap.from_quality .. swap.to .. swap.to_quality)
+  end
+  local key = table.concat(parts, "|")
+  if record.auto_key ~= key then record.auto_key, record.auto_since = key, tick end
+  if result.gain < cfg.auto_min_gain then record.auto_note = "gain" return false end
+  if record.auto_last and tick - record.auto_last < cfg.auto_cooldown * 60 then record.auto_note = "cooldown" return false end
+  if tick - record.auto_since < cfg.auto_steady * 60 then record.auto_note = "steady" return false end
+  local entity = record.entity
+  if entity.item_request_proxy then record.auto_note = "busy" return false end
+  if not entity.surface.platform then
+    local network = entity.surface.find_logistic_networks_by_construction_area(entity.position, entity.force)[1]
+    if not network then record.auto_note = "unreached" return false end
+    local need = {}
+    for _, swap in pairs(result.swaps) do
+      local id = swap.to .. "/" .. swap.to_quality
+      need[id] = need[id] or {name = swap.to, quality = swap.to_quality, count = 0}
+      need[id].count = need[id].count + swap.count
+    end
+    for _, item in pairs(need) do
+      if network.get_item_count{name = item.name, quality = item.quality} < item.count then record.auto_note = "short" return false end
+    end
+  end
+  record.auto_note = nil
+  if request_swaps({entity}) > 0 then
+    record.auto_last, record.auto_key = tick, nil
+    return true
+  end
+  return false
+end
+
+local function set_auto(record, on)
+  mark_flag(record, "auto", on)
+  record.auto_key, record.auto_note = nil, nil
+  update(record)
+end
+
+--- turns automatic swaps on or off for the tracked machines and beacons among `entities`; returns
+--- how many changed
+local function set_auto_in(entities, on)
+  local changed = 0
+  for _, entity in pairs(entities) do
+    local record = track(entity)
+    if record and (storage.auto[record.unit] == true) ~= on then
+      set_auto(record, on)
+      changed = changed + 1
+    end
+  end
+  return changed
 end
 
 local function cancel_swaps(entities)
@@ -1038,13 +1424,20 @@ local function machines_in(event, player)
 end
 
 ---------------------------------------------------------------- outlines while dragging the planner
--- storage.outlines: player index -> {alt = bool, objects = {unit -> render object}}
+-- storage.outlines: player index -> {mode = selection mode, objects = {unit -> render object}}
 -- drag: machines with a swap to make (green: to productivity, orange: to speed)
--- alt-drag: machines with a requested swap that would be cancelled (red)
+-- shift-drag: machines with a requested swap that would be cancelled (red)
+-- right-drag: machines and beacons that would get automatic swaps (blue)
+-- shift-right-drag: machines and beacons whose automatic swaps would be turned off (grey)
 local CANCEL_COLOR = {r = 1, g = 0.4, b = 0.3}
+local AUTO_ON_COLOR = {r = 0.3, g = 0.6, b = 1}
+local AUTO_OFF_COLOR = {r = 0.6, g = 0.6, b = 0.6}
+local MODE = defines.selection_mode
 
-local function outline_color(record, alt)
-  if alt then return pending_proxy(record) and CANCEL_COLOR or nil end
+local function outline_color(record, mode)
+  if mode == MODE.alt_select then return pending_proxy(record) and CANCEL_COLOR or nil end
+  if mode == MODE.reverse_select then return not storage.auto[record.unit] and AUTO_ON_COLOR or nil end
+  if mode == MODE.alt_reverse_select then return storage.auto[record.unit] and AUTO_OFF_COLOR or nil end
   if record.sig == nil or record.sig == "pending" then return nil end
   return record.to_prod and TO_PROD_COLOR or TO_SPEED_COLOR
 end
@@ -1062,21 +1455,20 @@ local function show_outlines(event)
   if event.item ~= TOOL then return end
   local player = game.get_player(event.player_index)
   if not player then return end
-  local alt = event.selection_mode == defines.selection_mode.alt_select
-    or event.selection_mode == defines.selection_mode.alt_reverse_select
+  local mode = event.selection_mode
   local mine = storage.outlines[event.player_index]
-  if mine and mine.alt ~= alt then
+  if mine and mine.mode ~= mode then
     clear_outlines(event.player_index)
     mine = nil
   end
   if not mine then
-    mine = {alt = alt, objects = {}}
+    mine = {mode = mode, objects = {}}
     storage.outlines[event.player_index] = mine
   end
   local objects, keep = mine.objects, {}
   for _, entity in pairs(machines_in(event, player)) do
     local record = entity.unit_number and storage.records[entity.unit_number]
-    local color = record and outline_color(record, alt)
+    local color = record and outline_color(record, mode)
     if color then
       keep[record.unit] = true
       local object = objects[record.unit]
@@ -1125,6 +1517,23 @@ script.on_event(defines.events.on_player_alt_selected_area, function(event)
   player.print({"msa.cancelled", cancel_swaps(machines_in(event, player))})
 end)
 
+-- right-drag: automatic swaps on, shift-right-drag: off
+script.on_event(defines.events.on_player_reverse_selected_area, function(event)
+  if event.item ~= TOOL then return end
+  clear_outlines(event.player_index)
+  local player = game.get_player(event.player_index)
+  if not player then return end
+  player.print({"msa.auto-on", set_auto_in(machines_in(event, player), true)})
+end)
+
+script.on_event(defines.events.on_player_alt_reverse_selected_area, function(event)
+  if event.item ~= TOOL then return end
+  clear_outlines(event.player_index)
+  local player = game.get_player(event.player_index)
+  if not player then return end
+  player.print({"msa.auto-off", set_auto_in(machines_in(event, player), false)})
+end)
+
 ---------------------------------------------------------------- machine window panel
 
 local PANEL = "msa_panel"
@@ -1132,6 +1541,7 @@ local ANCHOR = {
   ["assembling-machine"] = defines.relative_gui_type.assembling_machine_gui,
   ["furnace"] = defines.relative_gui_type.furnace_gui,
   ["mining-drill"] = defines.relative_gui_type.mining_drill_gui,
+  ["beacon"] = defines.relative_gui_type.beacon_gui,
 }
 
 local function percent(value) return string.format("%+.0f%%", value * 100) end
@@ -1140,7 +1550,7 @@ local function percent(value) return string.format("%+.0f%%", value * 100) end
 local function swap_from_inventory(player, entity)
   local record = track(entity)
   if not record or pending_proxy(record) then return 0, 0 end
-  local result = analyse(entity, machine_info(entity), record)
+  local result = advise(entity, machine_info(entity), record)
   local main = player.get_main_inventory()
   if not (result and main) then return 0, 0 end
   local slots = entity.get_module_inventory()
@@ -1150,11 +1560,11 @@ local function swap_from_inventory(player, entity)
     for slot = 1, #slots do
       if left == 0 then break end
       local stack = slots[slot]
-      if not used[slot] and stack.valid_for_read and stack.name == swap.from and stack.quality.name == swap.quality then
-        if main.get_item_count{name = swap.to, quality = swap.quality} == 0 then break end
-        main.remove{name = swap.to, quality = swap.quality, count = 1}
-        stack.set_stack{name = swap.to, quality = swap.quality, count = 1}
-        local old = {name = swap.from, quality = swap.quality, count = 1}
+      if not used[slot] and stack.valid_for_read and stack.name == swap.from and stack.quality.name == swap.from_quality then
+        if main.get_item_count{name = swap.to, quality = swap.to_quality} == 0 then break end
+        main.remove{name = swap.to, quality = swap.to_quality, count = 1}
+        stack.set_stack{name = swap.to, quality = swap.to_quality, count = 1}
+        local old = {name = swap.from, quality = swap.from_quality, count = 1}
         if player.insert(old) == 0 then
           entity.surface.spill_item_stack{position = player.position, stack = old, force = player.force}
         end
@@ -1170,7 +1580,7 @@ end
 
 local function have_count(player, swap)
   local main = player.get_main_inventory()
-  return main and main.get_item_count{name = swap.to, quality = swap.quality} or 0
+  return main and main.get_item_count{name = swap.to, quality = swap.to_quality} or 0
 end
 
 local function panel_state(player, entity)
@@ -1178,12 +1588,13 @@ local function panel_state(player, entity)
   if not record then return nil end
   local skip = skip_reason(record, machine_info(entity))
   local pending = pending_proxy(record) ~= nil
-  local result = not skip and not pending and analyse(entity, machine_info(entity), record) or nil
-  if result and result.gain < cfg.min_gain then result = nil end
-  -- how busy the machine is, shown when it limits the advice
+  local beacon = entity.type == "beacon"
+  local result, reason
+  if not skip and not pending then result, reason = advise(entity, machine_info(entity), record) end
+  if result and result.gain < cfg.min_gain then result, reason = nil, "optimal" end
   -- what holds the machine back, shown when it shapes the advice
   local measuring, use = false, nil
-  if not skip and not pending then
+  if not skip and not pending and not beacon then
     if record.measured then
       use = supply_share(record, entity)
       if use and use >= BOTTLENECK then use = nil end
@@ -1191,14 +1602,22 @@ local function panel_state(player, entity)
       measuring = capacity_of(entity) ~= nil and (UNPOWERED[entity.status] and "power" or true)
     end
   end
+  local auto = storage.auto[record.unit] == true
+  local auto_note, auto_wait = auto and result and record.auto_note or nil, nil
+  if auto_note == "steady" then
+    auto_wait = math.max(0, math.ceil(cfg.auto_steady - (game.tick - (record.auto_since or game.tick)) / 60))
+  elseif auto_note == "cooldown" then
+    auto_wait = math.max(0, math.ceil(cfg.auto_cooldown - (game.tick - (record.auto_last or game.tick)) / 60))
+  end
   local parts = {pending and "p" or "-", skip or "-", measuring and tostring(measuring) or "-", use and string.format("%.0f", use * 100) or "-",
-    output_held(record) and "o" or "-"}
+    output_held(record) and "o" or "-", reason or "-", auto and "a" or "-", auto_note or "-", auto_wait or "-"}
   if result then
     table.insert(parts, label(result))
     for _, swap in pairs(result.swaps) do table.insert(parts, have_count(player, swap)) end
   end
   return {record = record, pending = pending, result = result, skip = skip, use = use, measuring = measuring,
-    output = use ~= nil and output_held(record), sig = table.concat(parts, "|")}
+    output = use ~= nil and output_held(record), beacon = beacon, reason = reason, auto = auto, auto_note = auto_note,
+    auto_wait = auto_wait, sig = table.concat(parts, "|")}
 end
 
 local function fill_panel(player, frame, entity, state)
@@ -1210,8 +1629,9 @@ local function fill_panel(player, frame, entity, state)
     l.style.single_line = false
     return l
   end
-  inner.add{type = "checkbox", name = "msa_ignore", caption = {"msa.panel-ignore"}, tooltip = {"msa.panel-ignore-tip"},
-    state = state.skip == "ignored"}
+  inner.add{type = "checkbox", name = "msa_ignore", caption = {state.beacon and "msa.panel-ignore-beacon" or "msa.panel-ignore"},
+    tooltip = {"msa.panel-ignore-tip"}, state = state.skip == "ignored"}
+  inner.add{type = "checkbox", name = "msa_auto", caption = {"msa.panel-auto"}, tooltip = {"msa.panel-auto-tip"}, state = state.auto}
   if state.skip == "ignored" then
     line({"msa.panel-ignored"})
     return
@@ -1223,6 +1643,10 @@ local function fill_panel(player, frame, entity, state)
     line({"msa.panel-pending"}, "bold_label")
     local buttons = inner.add{type = "flow", direction = "horizontal"}
     buttons.add{type = "button", name = "msa_cancel", caption = {"msa.panel-cancel"}}
+    return
+  end
+  if state.beacon and not state.result then
+    line({"msa.panel-beacon-" .. (state.reason or "empty")})
     return
   end
   if state.measuring then
@@ -1249,14 +1673,30 @@ local function fill_panel(player, frame, entity, state)
   for _, swap in pairs(result.swaps) do
     local have = have_count(player, swap)
     if have < swap.count then enough = false end
-    line(string.format("%d× [item=%s,quality=%s] → [item=%s,quality=%s]", swap.count, swap.from, swap.quality, swap.to, swap.quality))
-    local have_line = line({"msa.panel-have", have, string.format("[item=%s,quality=%s]", swap.to, swap.quality)})
+    line(string.format("%d× [item=%s,quality=%s] → [item=%s,quality=%s]", swap.count, swap.from, swap.from_quality, swap.to, swap.to_quality))
+    local have_line = line({"msa.panel-have", have, string.format("[item=%s,quality=%s]", swap.to, swap.to_quality)})
     have_line.style.font_color = have >= swap.count and {r = 0.7, g = 0.7, b = 0.7} or {r = 1, g = 0.5, b = 0.4}
   end
-  local gain_line = line({"msa.panel-gain", string.format("+%.1f%%", result.gain * 100)}, "bold_label")
+  local gain_line
+  if result.beacon then
+    if result.machines == 1 then
+      gain_line = line({"msa.panel-beacon-gain-one", string.format("+%.1f%%", result.gain * 100)}, "bold_label")
+    else
+      gain_line = line({"msa.panel-beacon-gain", string.format("+%.1f%%", result.gain * 100), result.machines,
+        string.format("+%.1f%%", result.average * 100)}, "bold_label")
+    end
+  else
+    gain_line = line({"msa.panel-gain", string.format("+%.1f%%", result.gain * 100)}, "bold_label")
+  end
   gain_line.style.font_color = result.to_prod and TO_PROD_COLOR or TO_SPEED_COLOR
-  line({"msa.panel-speed", percent(result.speed), percent(result.new_speed)})
-  line({"msa.panel-prod", percent(result.prod), percent(result.new_prod)})
+  if not result.beacon then
+    line({"msa.panel-speed", percent(result.speed), percent(result.new_speed)})
+    line({"msa.panel-prod", percent(result.prod), percent(result.new_prod)})
+  end
+  if state.auto_note then
+    local note = line({"msa.panel-auto-" .. state.auto_note, state.auto_wait or "", string.format("%.0f%%", cfg.auto_min_gain * 100)})
+    note.style.font_color = AUTO_ON_COLOR
+  end
   local buttons = inner.add{type = "flow", direction = "horizontal"}
   local swap_button = buttons.add{type = "button", name = "msa_swap_inventory", caption = {"msa.panel-swap-inventory"},
     tooltip = {enough and "msa.panel-swap-inventory-tip" or "msa.panel-swap-inventory-short"}}
@@ -1314,20 +1754,24 @@ script.on_event(defines.events.on_gui_closed, function(event)
   end
 end)
 
--- shift-right-click / shift-left-click (copy settings) also copies the ignore toggle
+-- shift-right-click / shift-left-click (copy settings) also copies the ignore and automatic toggles
 script.on_event(defines.events.on_entity_settings_pasted, function(event)
   local source, destination = event.source, event.destination
   if not (source and source.valid and destination and destination.valid) then return end
   local source_type = source.type == "entity-ghost" and source.ghost_type or source.type
   if not IS_MACHINE[source_type] then return end
   if destination.type == "entity-ghost" then
-    if IS_MACHINE[destination.ghost_type] then tag_ghost(destination, flag_of(source)) end
+    if IS_MACHINE[destination.ghost_type] then
+      for name in pairs(FLAGS) do tag_ghost(destination, name, flag_of(source, name)) end
+    end
     return
   end
   if not IS_MACHINE[destination.type] then return end
   local to = track(destination)
   if not to then return end
-  set_ignored(to, flag_of(source))
+  mark_flag(to, "auto", flag_of(source, "auto"))
+  to.auto_key, to.auto_note = nil, nil
+  set_ignored(to, flag_of(source, "ignored"))
   queue(destination) -- the paste usually changes the recipe too
   for index, open in pairs(storage.panels) do
     if open.entity == destination then
@@ -1339,14 +1783,14 @@ end)
 
 script.on_event(defines.events.on_gui_checked_state_changed, function(event)
   local element = event.element
-  if not (element and element.valid and element.name == "msa_ignore") then return end
+  if not (element and element.valid and (element.name == "msa_ignore" or element.name == "msa_auto")) then return end
   local player = game.get_player(event.player_index)
   local open = player and storage.panels[player.index]
   local entity = open and open.entity
   if not (entity and entity.valid) then return end
   local record = track(entity)
   if not record then return end
-  set_ignored(record, element.state)
+  if element.name == "msa_auto" then set_auto(record, element.state) else set_ignored(record, element.state) end
   refresh_panel(player)
 end)
 
@@ -1385,6 +1829,8 @@ script.on_nth_tick(60, function()
     if not proxy.valid then
       pending[unit] = nil
       storage.queue[unit] = true
+      local record = storage.records[unit]
+      if record and record.entity.valid and record.entity.type == "beacon" then queue_receivers(record.entity) end
     end
   end
 end)
@@ -1409,16 +1855,25 @@ remote.add_interface(MOD, {
     set_ignored(record, ignored)
     return true
   end,
+  set_auto = function(entity, on)
+    local record = track(entity)
+    if not record then return false end
+    set_auto(record, on)
+    return true
+  end,
   tag_blueprint = function(target, mapping) return tag_blueprint(target, mapping) end,
   -- for tests: what dragging the planner over `area` outlines (alt = alt-drag); returns {unit -> color}
+  -- (mode: "select", "alt", "reverse" or "alt-reverse"; true means "alt")
   preview_selection = function(player_index, surface, area, alt)
-    show_outlines{item = TOOL, player_index = player_index, surface = surface, area = area,
-      selection_mode = alt and defines.selection_mode.alt_select or defines.selection_mode.select}
+    local modes = {select = MODE.select, alt = MODE.alt_select, reverse = MODE.reverse_select, ["alt-reverse"] = MODE.alt_reverse_select}
+    local mode = alt == true and MODE.alt_select or modes[alt or "select"] or MODE.select
+    show_outlines{item = TOOL, player_index = player_index, surface = surface, area = area, selection_mode = mode}
     local mine = storage.outlines[player_index]
     local out = {}
     for unit, object in pairs(mine and mine.objects or {}) do
       local c = object.color
-      out[unit] = (c.g > 0.9 and "green") or (c.b < 0.25 and "orange") or "red"
+      out[unit] = (c.b > 0.9 and "blue") or (c.r == c.g and c.g == c.b and "grey") or (c.g > 0.9 and "green")
+        or (c.b < 0.25 and "orange") or "red"
     end
     return out
   end,
@@ -1431,10 +1886,22 @@ remote.add_interface(MOD, {
     -- bottleneck or not measured yet (measured = false). supply: crafts per second it gets to do,
     -- capacity: crafts per second it could do, output_held: held back by a backed-up output,
     -- advice: what the badge shows (nil for none)
+    local auto = storage.auto[record.unit] == true
+    if entity.type == "beacon" then
+      local advice, reason = analyse_beacon(entity, record)
+      return {family = machine.family, skip = skip_reason(record, machine), pending = pending_proxy(record) ~= nil,
+        reason = reason, advice = advice, auto = auto, auto_note = record.auto_note}
+    end
     return {family = machine.family, skip = skip_reason(record, machine), pending = pending_proxy(record) ~= nil,
+      auto = auto, auto_note = record.auto_note,
       measured = record.measured == true, use = record.measured and supply_share(record, entity) or nil,
       supply = record.supply, capacity = capacity_of(entity), output_held = output_held(record),
       advice = analyse(entity, machine, record)}
+  end,
+  -- modules the force counts as made: {name -> {quality -> true}}
+  made_modules = function(force)
+    force = type(force) == "string" and game.forces[force] or force
+    return storage.made and storage.made[force.index] or {}
   end,
 })
 
@@ -1464,8 +1931,11 @@ script.on_event(defines.events.on_tick, function()
     else
       destroy_renders(record)
       storage.records[record.unit] = nil
-      storage.ignored[record.unit] = nil
-      if record.spot and storage.ignored_at[record.spot] == record.unit then storage.ignored_at[record.spot] = nil end
+      for _, flag in pairs(FLAGS) do
+        storage[flag.store][record.unit] = nil
+        local at = storage[flag.at]
+        if record.spot and at[record.spot] == record.unit then at[record.spot] = nil end
+      end
       list[i] = list[#list]
       list[#list] = nil
     end
