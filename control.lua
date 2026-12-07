@@ -313,9 +313,14 @@ end
 
 local function pending_proxy(record)
   local proxy = storage.pending[record.unit]
-  if proxy and proxy.valid then return proxy end
-  storage.pending[record.unit] = nil
-  return nil
+  if not proxy then return nil end
+  if proxy.valid then return proxy end
+  -- once robots have taken the old modules out, the game replaces the request with a new one
+  -- for the modules still to come: that one is still ours
+  local entity = record.entity
+  proxy = entity.valid and entity.item_request_proxy
+  storage.pending[record.unit] = proxy or nil
+  return proxy or nil
 end
 
 -- what a machine waits for when it isn't working: its ingredients, or room for its products
@@ -490,6 +495,40 @@ end
 --- what decides a crafting machine's (or drill's) items per second; nil if it has no recipe.
 ---   speed, prod  its effects now (prod with research), counting only effects that work on it
 ---   cap          the most crafts per second it gets to do, from its supply (nil: its speed decides)
+--- the machine's total speed bonus before the game clamps it at -80%: entity.effects only says
+--- -0.8 there, which would make every speed module look like a huge gain. Summed here from its
+--- base effect, its modules and its working beacons.
+local function raw_speed(entity, reported)
+  if reported > MIN_SPEED + 1e-6 then return reported end
+  local total = 0
+  local receiver = entity.prototype.effect_receiver
+  local base = receiver and receiver.base_effect
+  if base and base.speed then total = total + base.speed end
+  local inventory = entity.get_module_inventory()
+  for i = 1, inventory and #inventory or 0 do
+    local stack = inventory[i]
+    if stack.valid_for_read then total = total + effects_of(stack.name, stack.quality.name) end
+  end
+  local beacons = entity.get_beacons() or {}
+  local counts = {}
+  for _, beacon in pairs(beacons) do counts[beacon.name] = (counts[beacon.name] or 0) + 1 end
+  for _, beacon in pairs(beacons) do
+    if beacon.status == defines.entity_status.working then
+      local proto = beacon.prototype
+      local profile = proto.profile or {}
+      local n = proto.beacon_counter == "same_type" and counts[beacon.name] or #beacons
+      local reach = (proto.distribution_effectivity + (proto.distribution_effectivity_bonus_per_quality_level or 0) * beacon.quality.level)
+        * (#profile > 0 and profile[math.min(math.max(n, 1), #profile)] or 1)
+      local modules = beacon.get_module_inventory()
+      for i = 1, modules and #modules or 0 do
+        local stack = modules[i]
+        if stack.valid_for_read then total = total + effects_of(stack.name, stack.quality.name) * reach end
+      end
+    end
+  end
+  return math.min(total, reported)
+end
+
 local function machine_model(entity, machine, record)
   local recipe, research, max_prod = nil, 0, math.huge
   if entity.type == "mining-drill" then
@@ -504,9 +543,9 @@ local function machine_model(entity, machine, record)
   end
   local speed_ok, prod_ok = effect_works(SPEED, machine, recipe), effect_works(PROD, machine, recipe)
   -- entity.effects is the machine's total (its modules, beacons, base effect); research comes on top.
-  -- The reported speed is clamped at -80%; below that the real total is unknown and is taken as -80%.
+  -- The reported speed is clamped at -80%; below that the real total is summed by raw_speed.
   local effects = entity.effects or {}
-  local speed = speed_ok and effects.speed or 0
+  local speed = speed_ok and raw_speed(entity, effects.speed or 0) or 0
   local model = {recipe = recipe, speed = speed, prod = (prod_ok and effects.productivity or 0) + research,
     max_prod = max_prod, speed_ok = speed_ok, prod_ok = prod_ok}
   -- a machine held back by its inputs (or its output) can't use more speed: crafts per second are
@@ -676,10 +715,11 @@ local function analyse(entity, machine, record)
   if share and (share < IDLE or output_held(record)) then return nil end
   local groups = module_groups(entity)
   if not groups or #groups == 0 then return nil end
-  -- a swap requested in one of its beacons changes this machine's numbers: wait for it
+  -- a request still open on it or one of its beacons (from the planner or anything else) is about
+  -- to change this machine's numbers: wait for it
+  if entity.item_request_proxy then return nil end
   for _, beacon in pairs(entity.get_beacons() or {}) do
-    local beacon_record = beacon.unit_number and storage.records[beacon.unit_number]
-    if beacon_record and pending_proxy(beacon_record) then return nil end
+    if beacon.item_request_proxy then return nil end
   end
   local model = machine_model(entity, machine, record)
   if not model then return nil end
@@ -725,10 +765,9 @@ local function analyse_beacon(entity, record, plan)
   for _, receiver in pairs(receivers) do
     local r = CRAFTER[receiver.type] and receiver.unit_number and storage.records[receiver.unit_number]
     if not r then return nil, "untracked" end
-    if pending_proxy(r) and not fresh[r.unit] then return nil, "pending" end
+    if receiver.item_request_proxy and not fresh[r.unit] then return nil, "pending" end
     for _, other in pairs(receiver.get_beacons()) do
-      local other_record = other ~= entity and other.unit_number and storage.records[other.unit_number]
-      if other_record and pending_proxy(other_record) and not fresh[other_record.unit] then return nil, "pending" end
+      if other ~= entity and other.item_request_proxy and not fresh[other.unit_number] then return nil, "pending" end
     end
     if not r.measured then
       waiting = "measuring"
@@ -1827,10 +1866,17 @@ script.on_nth_tick(60, function()
   if not pending then return end
   for unit, proxy in pairs(pending) do
     if not proxy.valid then
-      pending[unit] = nil
-      storage.queue[unit] = true
       local record = storage.records[unit]
-      if record and record.entity.valid and record.entity.type == "beacon" then queue_receivers(record.entity) end
+      local entity = record and record.entity.valid and record.entity
+      local now = entity and entity.item_request_proxy
+      if now then
+        -- robots took the old modules out and the game made a new request for the rest: still ours
+        pending[unit] = now
+      else
+        pending[unit] = nil
+        storage.queue[unit] = true
+        if entity and entity.type == "beacon" then queue_receivers(entity) end
+      end
     end
   end
 end)

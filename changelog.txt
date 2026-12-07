@@ -1,4 +1,10 @@
 ---------------------------------------------------------------------------------------------------
+Version: 1.7.1
+Date: 2026-12-07
+  Bugfixes:
+    - Beacons around one machine could all be swapped to productivity modules, one drag after another, while robots were still delivering the first swaps. Machines and beacons now wait until every requested module has arrived.
+    - Correct gains for machines slowed down to the -80% speed limit (no more +1912% badges).
+---------------------------------------------------------------------------------------------------
 Version: 1.7.0
 Date: 2026-12-07
   Features:
