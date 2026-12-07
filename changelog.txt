@@ -1,4 +1,24 @@
 ---------------------------------------------------------------------------------------------------
+Version: 1.6.1
+Date: 2026-12-07
+  Bugfixes:
+    - Advice no longer flips right after a swap is made. A machine held back by its inputs is now measured by how many crafts per second its inputs allow, which a module swap doesn't change. Before, the swap reset the measurement and the machine was taken as fully busy until measured again, so it was told to swap back.
+    - Machines whose output is backed up get no advice. More productivity only lets them make the same products from fewer crafts, so the promised gain never came. They are recognised by their status, and by how their crafts change after a productivity change (inserters stop filling a machine whose output is full, so it reports an ingredient shortage).
+    - When a swap to productivity turns out to have cut too much speed, the advice adds back speed a module at a time instead of undoing the whole swap.
+    - Machines are measured only while they have full power (and fuel, and heat). During a brownout every machine looks held back by its inputs, which led to advice to swap to productivity everywhere.
+    - A newly built machine (or one with a new recipe) no longer gets a string of changing advice while it fills up. Its first measuring window (about 10 seconds) isn't counted, and it gets no advice until it has been measured, within about half a minute. The side panel says when a machine is still being measured.
+---------------------------------------------------------------------------------------------------
+Version: 1.6.0
+Date: 2026-12-07
+  Changes:
+    - Machines that are not kept busy (short of ingredients, or a full output) no longer get advice to swap to speed modules, which would only lower their output. The advice counts speed only up to what the machine can use, plus 10% headroom. The side panel shows how busy the machine is.
+    - Almost idle machines get no advice.
+    - The swap planner says when machines are outside every construction robot area, or when the logistic network has too few of the new modules.
+    - The "swap requested" badge clears within a second of the robots finishing, instead of up to one full re-check later.
+    - The best swap is found by trying every combination of modules, so machines with several module qualities always get the best one.
+  Bugfixes:
+    - Fixed a possible multiplayer desync when another mod changes recipe productivity without a research.
+---------------------------------------------------------------------------------------------------
 Version: 1.5.0
 Date: 2026-12-06
   Changes:

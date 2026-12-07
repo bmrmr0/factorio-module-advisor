@@ -4,6 +4,8 @@
 -- round), keeping each module's quality. Output rate is taken as
 --   (1 + max(speed, -0.8)) * (1 + clamp(productivity + research, 0, recipe max))
 -- which is what the game uses; other effects (power, pollution, quality) are ignored.
+-- A machine that its inputs (or a full output) keep from working all the time can't use more
+-- speed: its output is capped at what it makes now, plus some headroom (see measure).
 
 local MOD = "module-swap-advisor"
 local SPEED, PROD = "speed", "productivity"
@@ -13,6 +15,12 @@ local MIN_SPEED = -0.8
 local TO_PROD_COLOR = {r = 0.35, g = 1, b = 0.35}
 local TO_SPEED_COLOR = {r = 1, g = 0.7, b = 0.2}
 local RESEARCH_REFRESH = 3600 -- ticks; research bonuses are also refreshed on research events
+local USE_WINDOW = 600  -- ticks of crafting behind one measurement of how busy a machine is
+local BOTTLENECK = 0.97 -- busier than this: the machine's own speed limits its output
+local HEADROOM = 1.1    -- a busy-limited machine keeps 10% more speed than its inputs need
+local IDLE = 0.05       -- busy less than this: no advice
+local LOOK_EVERY = 120  -- ticks between two looks at what a machine waits for
+local OUTPUT_HELD = 0.2 -- share of waiting with a backed-up output from which no swap is advised
 
 ---------------------------------------------------------------- settings (cached)
 
@@ -36,11 +44,12 @@ local by_category    -- category -> array of module records
 local effect_cache   -- name .. "/" .. quality -> {speed, prod}
 local machine_cache  -- entity name -> {cats, effects, offset}
 local counterpart_cache
-local research_cache -- force index -> recipe name -> bonus
-local recipe_cache   -- recipe name -> {name, max_prod, cats, effects} or false
+local recipe_cache   -- recipe name -> {name, max_prod, energy, cats, effects} or false
+-- research bonuses are cached in storage.research (force index -> recipe name -> bonus): they can
+-- change without an event, so a cache outside storage could differ between players and desync
 
 local function reset_caches()
-  modules, by_category, effect_cache, machine_cache, counterpart_cache, research_cache, recipe_cache = nil, nil, {}, {}, {}, {}, {}
+  modules, by_category, effect_cache, machine_cache, counterpart_cache, recipe_cache = nil, nil, {}, {}, {}, {}
 end
 reset_caches()
 
@@ -107,6 +116,7 @@ local function recipe_info(name)
     info = proto and {
       name = name,
       max_prod = proto.maximum_productivity or math.huge,
+      energy = proto.energy,
       cats = proto.allowed_module_categories,
       effects = proto.allowed_effects,
     } or false
@@ -118,10 +128,15 @@ end
 local MINING = {} -- key for the mining drill bonus
 local function research_bonus(entity, recipe_name)
   local index = entity.force_index
-  local per_force = research_cache[index]
+  local cache = storage.research
+  if not cache then
+    cache = {}
+    storage.research = cache
+  end
+  local per_force = cache[index]
   if not per_force then
     per_force = {}
-    research_cache[index] = per_force
+    cache[index] = per_force
   end
   local key = recipe_name or MINING
   local bonus = per_force[key]
@@ -190,29 +205,204 @@ local function recipe_name_of(entity)
   return nil
 end
 
---- returns nil, or {swaps = {{from, to, quality, count}...}, gain = fraction, to_prod = bool}
-local function analyse(entity, machine)
+--- productivity a crafting machine gets on `recipe` (modules, beacons, base effect, research), capped
+local function crafting_prod(entity, recipe)
+  local effects = entity.effects or {}
+  local prod = (effects.productivity or 0) + research_bonus(entity, recipe.name)
+  return math.max(0, math.min(prod, recipe.max_prod))
+end
+
+-- what a machine waits for when it isn't working: its ingredients, or room for its products
+local status = defines.entity_status
+local STARVED = {
+  [status.item_ingredient_shortage] = true, [status.fluid_ingredient_shortage] = true,
+  [status.no_ingredients] = true, [status.no_input_fluid] = true, [status.low_input_fluid] = true,
+}
+-- not at full power (or fuel, or heat): a machine slowed down by that looks held back by its inputs,
+-- so a window in which it is seen like this doesn't count
+local UNPOWERED = {
+  [status.low_power] = true, [status.no_power] = true, [status.no_fuel] = true,
+  [status.recharging_after_power_outage] = true, [status.not_plugged_in_electric_network] = true,
+  [status.frozen] = true, [status.low_temperature] = true,
+}
+local BLOCKED = {
+  [status.waiting_for_space_in_destination] = true, [status.full_output] = true,
+  [status.not_enough_space_in_output] = true,
+}
+
+--- What holds a machine back is measured as a supply: how many crafts per second its inputs (or its
+--- output) allow. A supply doesn't change when modules are swapped, so advice made from it still
+--- holds after the swap is made.
+---   record.meter    the window being measured (at least USE_WINDOW ticks at one capacity). Only
+---                   windows at full power count: one in which the machine is seen short of power,
+---                   fuel or heat is dropped.
+---   record.measured true once a window was measured; until then the machine gets no advice
+---   record.warmed   the first window after building or a recipe change (filling up) was skipped
+---   record.supply   crafts per second the machine gets to do when that is below its capacity;
+---                   nil when the machine itself was the bottleneck
+---   record.output_held  0..1: how much of its waiting the machine spends with its output backed up
+---                   rather than short of ingredients. A machine whose output is backed up can't
+---                   make more items per second with any swap: productivity only lets it make the
+---                   same items from fewer crafts.
+---   record.output_bound  set when a change of productivity changed its crafts per second the way
+---                   a backed-up output does (see close_window)
+--- Capacity is crafts per second at the current speed for crafting machines. Mining drills have
+--- no craft counter: their capacity is 1 + speed bonus, and what they get to do is the share of
+--- looks where their output wasn't blocked.
+
+--- crafts per second the machine could do now (mining drills: 1 + speed bonus); nil if unknown
+local function capacity_of(entity)
+  if entity.type == "mining-drill" then
+    local effects = entity.effects or {}
+    return 1 + math.max(effects.speed or 0, MIN_SPEED)
+  end
+  local name = recipe_name_of(entity)
+  local recipe = name and recipe_info(name)
+  if not (recipe and recipe.energy > 0) then return nil end
+  local capacity = entity.crafting_speed / recipe.energy
+  return capacity > 0 and capacity or nil, recipe
+end
+
+--- a finished window: `rate` done at `capacity`.
+---   busy below BOTTLENECK - 0.04: the machine is held back and `rate` is its supply.
+---   busier than that, the machine ran close to its capacity, so `rate` only shows that the supply is
+---   at least that much: a known supply can be raised by it but never lowered (else each swap to
+---   productivity would lower the supply and bring advice to swap even more).
+---   from BOTTLENECK on, a known supply below `capacity` was too low: it is raised to just above
+---   `capacity`.
+local function close_window(record, rate, capacity, meter)
+  local busy, supply = rate / capacity, record.supply
+  if busy < BOTTLENECK - 0.04 then
+    local prod, before = meter.prod, record.supply_prod
+    if supply and prod and before and prod ~= before then
+      -- productivity changed since the supply was measured (a swap, or research). A machine short of
+      -- ingredients still does the same crafts per second; one whose output is backed up does fewer
+      -- (more products per craft, same products per second). Inserters stop filling a machine whose
+      -- output is full, so its status says "ingredient shortage" and only this tells the two apart.
+      local if_output = supply * (1 + before) / (1 + prod)
+      record.output_bound = math.abs(rate - if_output) < math.abs(rate - supply) or nil
+      record.supply = rate
+    else
+      record.supply = supply and supply * 0.6 + rate * 0.4 or rate
+    end
+    record.supply_prod = prod
+    local waiting = meter.starved + meter.blocked
+    if waiting > 0 then
+      local held = meter.blocked / waiting
+      record.output_held = record.output_held and record.output_held * 0.6 + held * 0.4 or held
+    end
+  elseif supply then
+    if busy >= BOTTLENECK and supply < capacity then
+      -- the supply was underrated: it is at least `capacity`. Taken as a little more, so the advice
+      -- adds back speed a step at a time instead of undoing the whole last swap
+      record.supply, record.output_bound = capacity * HEADROOM, nil
+    elseif rate > supply then
+      record.supply = rate
+    end
+  end
+  record.measured = true
+end
+
+local function forget_measure(record)
+  record.meter, record.measured, record.warmed, record.supply, record.output_held = nil, nil, nil, nil, nil
+  record.output_bound, record.supply_prod = nil, nil
+end
+
+--- notes whether the machine has full power, and (at most once per LOOK_EVERY ticks) what it waits for
+local function look(meter, entity, tick)
+  local now = entity.status
+  if UNPOWERED[now] then meter.unpowered = true end
+  if meter.last and tick - meter.last < LOOK_EVERY then return end
+  meter.last = tick
+  meter.looks = meter.looks + 1
+  if STARVED[now] then meter.starved = meter.starved + 1 elseif BLOCKED[now] then meter.blocked = meter.blocked + 1 end
+end
+
+local function measure(record, entity)
+  local tick = game.tick
+  local meter = record.meter
+  if entity.type == "mining-drill" then
+    local capacity = capacity_of(entity)
+    if not meter or meter.capacity ~= capacity then
+      meter = {capacity = capacity, tick = tick, looks = 0, starved = 0, blocked = 0}
+      record.meter = meter
+    end
+    look(meter, entity, tick)
+    if tick - meter.tick >= USE_WINDOW and meter.looks >= 3 then
+      if not meter.unpowered then
+        -- a drill only ever waits for room for its output
+        meter.starved = 0
+        close_window(record, (meter.looks - meter.blocked) / meter.looks * capacity, capacity, meter)
+      end
+      record.meter = nil
+    end
+    return
+  end
+  local capacity, recipe = capacity_of(entity)
+  if not capacity then
+    forget_measure(record)
+    return
+  end
+  if meter and meter.recipe ~= recipe.name then -- new recipe, new inputs
+    forget_measure(record)
+    meter = nil
+  end
+  local prod = crafting_prod(entity, recipe)
+  -- products_finished also counts the extra products from productivity
+  local done = (entity.products_finished + entity.bonus_progress) / (1 + prod) + entity.crafting_progress
+  if meter and meter.capacity == capacity and meter.prod == prod then
+    look(meter, entity, tick)
+    if tick - meter.tick < USE_WINDOW then return end
+    if meter.unpowered then
+      -- not at full power at some point: this window doesn't count
+    elseif record.warmed then
+      close_window(record, (done - meter.done) / ((tick - meter.tick) / 60), capacity, meter)
+    else
+      record.warmed = true
+    end
+  end
+  meter = {recipe = recipe.name, capacity = capacity, prod = prod, tick = tick, done = done, looks = 0, starved = 0, blocked = 0}
+  record.meter = meter
+  look(meter, entity, tick)
+end
+
+--- the machine is held back, and at least OUTPUT_HELD of its waiting is with its output backed up.
+--- Even a part of the time is enough: with more productivity each craft makes more products, so the
+--- output backs up sooner and the machine does fewer crafts, not more products.
+local function output_held(record)
+  return record.supply ~= nil and (record.output_bound or (record.output_held or 0) >= OUTPUT_HELD)
+end
+
+--- share of its capacity the machine gets to use now (can be above 1 right after a swap that cut
+--- its speed), or nil when it is the bottleneck or not measured yet
+local function supply_share(record, entity)
+  if not record.supply then return nil end
+  local capacity = capacity_of(entity)
+  return capacity and record.supply / capacity or nil
+end
+
+--- returns nil, or {swaps = {{from, to, quality, count}...}, gain = fraction, to_prod = bool}.
+--- `record` (optional) supplies what holds the machine back; an unmeasured machine gets no advice.
+local function analyse(entity, machine, record)
+  if record and not record.measured then return nil end
+  local share = record and supply_share(record, entity)
+  if share and (share < IDLE or output_held(record)) then return nil end
   local inventory = entity.get_module_inventory()
   if not inventory then return nil end
   local contents = inventory.get_contents()
   if #contents == 0 then return nil end
   catalogue()
 
-  -- group the speed / productivity modules; sum the module effects
+  -- group the speed / productivity modules
   local groups, present_best = {}, {}
-  local module_speed, module_prod = 0, 0
   for _, stack in pairs(contents) do
-    local quality = stack.quality or "normal"
-    local s, p = effects_of(stack.name, quality)
-    module_speed = module_speed + s * stack.count
-    module_prod = module_prod + p * stack.count
-    local record = modules[stack.name]
-    if record then
-      table.insert(groups, {record = record, quality = quality, count = stack.count})
-      local best = present_best[record.category]
-      if not best or record.tier > best.tier
-          or (record.tier == best.tier and record.primary_normal > best.primary_normal) then
-        present_best[record.category] = record
+    local record_of = modules[stack.name]
+    if record_of then
+      table.insert(groups, {record = record_of, quality = stack.quality or "normal", count = stack.count})
+      local best = present_best[record_of.category]
+      if not best or record_of.tier > best.tier
+          or (record_of.tier == best.tier and record_of.primary_normal > best.primary_normal) then
+        present_best[record_of.category] = record_of
       end
     end
   end
@@ -242,43 +432,67 @@ local function analyse(entity, machine)
   end
   if #options == 0 then return nil end
 
-  -- everything that is not a module of this machine (beacons, base effect, surface) plus research.
+  -- entity.effects is the machine's total (its modules, beacons, base effect); research comes on top.
   -- The reported speed is clamped at -80%; below that the real total is unknown and is taken as -80%.
   local effects = entity.effects or {}
   local base_speed = effects.speed or 0
   local base_prod = (effects.productivity or 0) + research
 
+  -- a machine held back by its inputs (or its output) can't use more speed: crafts per second are
+  -- capped at its supply, plus HEADROOM so that a swap to productivity doesn't make it the bottleneck
+  local cap
+  if share then cap = (1 + math.max(base_speed, MIN_SPEED)) * share * HEADROOM end
+
   local function rate(speed, prod)
     if speed < MIN_SPEED then speed = MIN_SPEED end
     if prod < 0 then prod = 0 elseif prod > max_prod then prod = max_prod end
-    return (1 + speed) * (1 + prod)
-  end
-  local function total(override_index, override_x)
-    local s, p = base_speed, base_prod
-    for index, option in pairs(options) do
-      local x = (index == override_index) and override_x or option.x
-      s, p = s + x * option.ds, p + x * option.dp
-    end
-    return rate(s, p)
+    local crafts = 1 + speed
+    if cap and crafts > cap then crafts = cap end
+    return crafts * (1 + prod)
   end
 
   local current = rate(base_speed, base_prod)
+  if current <= 0 then return nil end
   local best = current
-  -- coordinate descent: few groups, objective is a product of two linear terms
-  for _ = 1, 8 do
-    local changed = false
-    for index, option in pairs(options) do
-      for x = 0, option.group.count do
-        if x ~= option.x then
-          local value = total(index, x)
-          if value > best * (1 + 1e-9) then
-            best, option.x, changed = value, x, true
+  -- try every combination (usually a few groups of a few modules each); a tie keeps the
+  -- combination found first, the one with the fewest swaps in the first groups
+  local n, x, combinations = #options, {}, 1
+  for _, option in pairs(options) do combinations = combinations * (option.group.count + 1) end
+  if combinations > 4096 then -- huge modded machines: one group at a time
+    for _ = 1, 8 do
+      local changed = false
+      for index, option in pairs(options) do
+        for k = 0, option.group.count do
+          local s, p = base_speed, base_prod
+          for j, other in pairs(options) do
+            local count = j == index and k or other.x
+            s, p = s + count * other.ds, p + count * other.dp
           end
+          local value = rate(s, p)
+          if value > best * (1 + 1e-9) then best, option.x, changed = value, k, true end
         end
       end
+      if not changed then break end
     end
-    if not changed then break end
+    n = 0
   end
+  local function search(i, s, p)
+    if n == 0 then return end
+    if i > n then
+      local value = rate(s, p)
+      if value > best * (1 + 1e-9) then
+        best = value
+        for j = 1, n do options[j].x = x[j] end
+      end
+      return
+    end
+    local option = options[i]
+    for k = 0, option.group.count do
+      x[i] = k
+      search(i + 1, s + k * option.ds, p + k * option.dp)
+    end
+  end
+  search(1, base_speed, base_prod)
 
   local gain = best / current - 1
   if gain <= 0 then return nil end
@@ -397,7 +611,8 @@ local function update(record)
   elseif pending_proxy(record) then
     sig = "pending"
   else
-    result = analyse(entity, machine)
+    measure(record, entity)
+    result = analyse(entity, machine, record)
     if result and result.gain >= cfg.min_gain then sig = label(result) else result = nil end
   end
   local first = record.renders and record.renders[1]
@@ -448,9 +663,13 @@ local function rescan()
   storage.replaced = nil
   storage.ignored_at = storage.ignored_at or {}
   storage.outlines = storage.outlines or {}
+  storage.research = storage.research or {}
   storage.cursor = storage.cursor or 1
   for _, surface in pairs(game.surfaces) do
     for _, entity in pairs(surface.find_entities_filtered{type = TYPES}) do track(entity) end
+  end
+  for _, record in pairs(storage.list) do -- 1.6.0 saves: busy shares measured the old way
+    record.use, record.limited, record.window, record.running, record.samples, record.sampled = nil, nil, nil, nil, nil, nil
   end
   for unit in pairs(storage.ignored) do -- 1.3 saves: index where ignored machines stand
     local record = storage.records[unit]
@@ -476,6 +695,7 @@ script.on_load(read_settings)
 script.on_configuration_changed(function()
   read_settings()
   reset_caches()
+  storage.research = {}
   rescan()
   redraw_all()
 end)
@@ -488,7 +708,7 @@ script.on_event(defines.events.on_runtime_mod_setting_changed, function(event)
   end
 end)
 
-local function forget_research() research_cache = {} end
+local function forget_research() storage.research = {} end
 script.on_event(defines.events.on_research_finished, forget_research)
 script.on_event(defines.events.on_research_reversed, forget_research)
 script.on_event(defines.events.on_technology_effects_reset, forget_research)
@@ -690,13 +910,70 @@ local function plans(entity, result)
   return inserts, removals, moved
 end
 
---- requests the swaps for `entities`; returns machines, modules, busy
+--- adds what the swap needs to `supply`: machines no construction robots reach, and the modules
+--- wanted from each logistic network. Space platforms build from their hub and are not checked.
+local function note_supply(supply, entity, inserts)
+  if entity.surface.platform then return end
+  local network = entity.surface.find_logistic_networks_by_construction_area(entity.position, entity.force)[1]
+  if not network then
+    supply.unreached = supply.unreached + 1
+    return
+  end
+  local wanted = supply.wanted[network.network_id]
+  if not wanted then
+    wanted = {network = network, items = {}}
+    supply.wanted[network.network_id] = wanted
+  end
+  for _, insert in pairs(inserts) do
+    local key = insert.id.name .. "/" .. insert.id.quality
+    local item = wanted.items[key]
+    if not item then
+      item = {name = insert.id.name, quality = insert.id.quality, count = 0}
+      wanted.items[key] = item
+    end
+    item.count = item.count + #insert.items.in_inventory
+  end
+end
+
+--- the modules the logistic networks don't have enough of: {{name, quality, count, have}...}
+local function shortages(supply)
+  local short = {}
+  for _, wanted in pairs(supply.wanted) do
+    if wanted.network.valid then
+      for _, item in pairs(wanted.items) do
+        local have = wanted.network.get_item_count{name = item.name, quality = item.quality}
+        if have < item.count then
+          table.insert(short, {name = item.name, quality = item.quality, count = item.count, have = have})
+        end
+      end
+    end
+  end
+  table.sort(short, function(a, b) return a.name .. a.quality < b.name .. b.quality end)
+  return short
+end
+
+--- tells the player about requested swaps that robots can't finish yet
+local function warn_supply(player, supply)
+  if supply.unreached > 0 then player.print({"msa.unreached", supply.unreached}) end
+  local short = shortages(supply)
+  if #short > 0 then
+    local parts = {}
+    for _, item in pairs(short) do
+      table.insert(parts, string.format("[item=%s,quality=%s] %d/%d", item.name, item.quality, item.have, item.count))
+    end
+    player.print({"msa.short", table.concat(parts, "  ")})
+  end
+end
+
+--- requests the swaps for `entities`; returns machines, modules, busy, supply
+--- (supply: {unreached = machines no robots reach, wanted = network id -> {network, items}})
 local function request_swaps(entities)
   local machines, modules, busy = 0, 0, 0
+  local supply = {unreached = 0, wanted = {}}
   for _, entity in pairs(entities) do
     local record = track(entity)
     if record and not pending_proxy(record) and not skip_reason(record, machine_info(entity)) then
-      local result = analyse(entity, machine_info(entity))
+      local result = analyse(entity, machine_info(entity), record)
       if result and result.gain >= cfg.min_gain then
         if entity.item_request_proxy then
           busy = busy + 1
@@ -714,6 +991,7 @@ local function request_swaps(entities)
             if proxy then
               storage.pending[record.unit] = proxy
               machines, modules = machines + 1, modules + moved
+              note_supply(supply, entity, inserts)
               update(record)
             end
           end
@@ -721,7 +999,7 @@ local function request_swaps(entities)
       end
     end
   end
-  return machines, modules, busy
+  return machines, modules, busy, supply
 end
 
 --- ignoring a machine also drops a swap the planner requested for it
@@ -829,13 +1107,14 @@ script.on_event(defines.events.on_player_selected_area, function(event)
   clear_outlines(event.player_index)
   local player = game.get_player(event.player_index)
   if not player then return end
-  local machines, modules, busy = request_swaps(machines_in(event, player))
+  local machines, modules, busy, supply = request_swaps(machines_in(event, player))
   if machines > 0 then
     player.print({"msa.requested", machines, modules})
   elseif busy == 0 then
     player.print({"msa.nothing"})
   end
   if busy > 0 then player.print({"msa.busy", busy}) end
+  warn_supply(player, supply)
 end)
 
 script.on_event(defines.events.on_player_alt_selected_area, function(event)
@@ -861,7 +1140,7 @@ local function percent(value) return string.format("%+.0f%%", value * 100) end
 local function swap_from_inventory(player, entity)
   local record = track(entity)
   if not record or pending_proxy(record) then return 0, 0 end
-  local result = analyse(entity, machine_info(entity))
+  local result = analyse(entity, machine_info(entity), record)
   local main = player.get_main_inventory()
   if not (result and main) then return 0, 0 end
   local slots = entity.get_module_inventory()
@@ -899,14 +1178,27 @@ local function panel_state(player, entity)
   if not record then return nil end
   local skip = skip_reason(record, machine_info(entity))
   local pending = pending_proxy(record) ~= nil
-  local result = not skip and not pending and analyse(entity, machine_info(entity)) or nil
+  local result = not skip and not pending and analyse(entity, machine_info(entity), record) or nil
   if result and result.gain < cfg.min_gain then result = nil end
-  local parts = {pending and "p" or "-", skip or "-"}
+  -- how busy the machine is, shown when it limits the advice
+  -- what holds the machine back, shown when it shapes the advice
+  local measuring, use = false, nil
+  if not skip and not pending then
+    if record.measured then
+      use = supply_share(record, entity)
+      if use and use >= BOTTLENECK then use = nil end
+    else
+      measuring = capacity_of(entity) ~= nil and (UNPOWERED[entity.status] and "power" or true)
+    end
+  end
+  local parts = {pending and "p" or "-", skip or "-", measuring and tostring(measuring) or "-", use and string.format("%.0f", use * 100) or "-",
+    output_held(record) and "o" or "-"}
   if result then
     table.insert(parts, label(result))
     for _, swap in pairs(result.swaps) do table.insert(parts, have_count(player, swap)) end
   end
-  return {record = record, pending = pending, result = result, skip = skip, sig = table.concat(parts, "|")}
+  return {record = record, pending = pending, result = result, skip = skip, use = use, measuring = measuring,
+    output = use ~= nil and output_held(record), sig = table.concat(parts, "|")}
 end
 
 local function fill_panel(player, frame, entity, state)
@@ -933,7 +1225,21 @@ local function fill_panel(player, frame, entity, state)
     buttons.add{type = "button", name = "msa_cancel", caption = {"msa.panel-cancel"}}
     return
   end
+  if state.measuring then
+    line({state.measuring == "power" and "msa.panel-measuring-power" or "msa.panel-measuring"})
+    return
+  end
   local result = state.result
+  local use = state.use
+  if use and use < IDLE then
+    line({"msa.panel-idle"})
+    return
+  end
+  if use then
+    local busy = line({state.output and "msa.panel-busy-output" or "msa.panel-busy", string.format("%.0f%%", use * 100)})
+    busy.style.font_color = {r = 0.7, g = 0.7, b = 0.7}
+    if state.output then return end
+  end
   if not result then
     line({"msa.panel-optimal"})
     return
@@ -1061,12 +1367,26 @@ script.on_event(defines.events.on_gui_click, function(event)
       player.create_local_flying_text{text = {"msa.swapped", swapped}, create_at_cursor = true}
     end
   elseif name == "msa_request" then
-    local machines, modules = request_swaps({entity})
+    local machines, modules, _, supply = request_swaps({entity})
     if machines > 0 then player.create_local_flying_text{text = {"msa.requested", machines, modules}, create_at_cursor = true} end
+    warn_supply(player, supply)
   else
     cancel_swaps({entity})
   end
   refresh_panel(player)
+end)
+
+-- a request is done when its proxy is gone (robots finished, or it was mined); there is no event
+-- for that, so pending machines are looked at once a second and re-checked when it happens
+script.on_nth_tick(60, function()
+  local pending = storage.pending
+  if not pending then return end
+  for unit, proxy in pairs(pending) do
+    if not proxy.valid then
+      pending[unit] = nil
+      storage.queue[unit] = true
+    end
+  end
 end)
 
 script.on_nth_tick(15, function()
@@ -1107,7 +1427,14 @@ remote.add_interface(MOD, {
     local record = track(entity)
     if not record then return nil end
     local machine = machine_info(entity)
-    return {family = machine.family, skip = skip_reason(record, machine), pending = pending_proxy(record) ~= nil}
+    -- use: share of its capacity its inputs (or output) let the machine use; nil when it is the
+    -- bottleneck or not measured yet (measured = false). supply: crafts per second it gets to do,
+    -- capacity: crafts per second it could do, output_held: held back by a backed-up output,
+    -- advice: what the badge shows (nil for none)
+    return {family = machine.family, skip = skip_reason(record, machine), pending = pending_proxy(record) ~= nil,
+      measured = record.measured == true, use = record.measured and supply_share(record, entity) or nil,
+      supply = record.supply, capacity = capacity_of(entity), output_held = output_held(record),
+      advice = analyse(entity, machine, record)}
   end,
 })
 

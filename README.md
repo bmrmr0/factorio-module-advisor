@@ -10,7 +10,7 @@ Swaps are only suggested between modules of the same tier and quality. When a be
 - **Side panel.** Opening a machine shows the exact swap, how many of the needed modules you are carrying, and speed and productivity before and after. Two buttons:
   - **Swap from inventory** does the swap right away with modules from your inventory.
   - **Request robots** asks construction robots to do it.
-- **Swap planner** (shortcut bar). Drag it over an area to have robots make every suggested swap. Alt-drag cancels pending requests.
+- **Swap planner** (shortcut bar). Drag it over an area to have robots make every suggested swap. Alt-drag cancels pending requests. It warns when machines are outside every construction robot area, or when the logistic network has too few of the new modules.
 - **Ignore toggle** in the side panel. An ignored machine gets no badge, and the planner skips it. The toggle is kept through:
   - copy-pasting settings (shift-right-click / shift-left-click)
   - Ctrl+C / Ctrl+V, Ctrl+X and blueprints
@@ -27,6 +27,8 @@ Output rate = (1 + speed) × (1 + productivity), where:
 
 - speed is clamped at −80 %, as the game does;
 - productivity includes recipe productivity research and is capped at the recipe's maximum.
+
+Extra speed only helps a machine that is busy all the time. The mod watches each machine for a while before giving advice, counting only time at full power (a brownout would make every machine look held back): how many crafts it gets done against what its speed allows, or for mining drills how often their output is blocked. A machine busy less than 93 % of the time is held back by its inputs or its output, and the mod remembers how many crafts per second those allow (it counts as busy again from 97 %, so the advice doesn't flicker). That number stays the same when modules are swapped, so advice still holds after you follow it. For such a machine, crafts per second are capped at that supply plus 10 % headroom: it never gets advice to swap to speed, and a swap to productivity never makes it the bottleneck. A new machine, or one whose recipe changed, gets advice after about half a minute. A machine whose output is backed up (even part of the time) gets no advice: more productivity would only let it make the same products from fewer crafts. Almost idle machines get no advice.
 
 Module, beacon and quality effects are read from the game itself, so modded modules work too.
 
