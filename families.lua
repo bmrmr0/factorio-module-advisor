@@ -21,10 +21,10 @@ return {
     {"smelting", "furnace"},
     {"crafting", "assembler"},
   },
-  -- every family has a setting "msa-exclude-<family>"; mining drills (and pumpjacks) and beacons by type
+  -- every family has a setting "msa-exclude-<family>"; mining drills (and pumpjacks), labs and beacons by type
   list = {
     "assembler", "chemical-plant", "oil-refinery", "furnace", "foundry", "electromagnetic-plant",
     "cryogenic-plant", "biochamber", "centrifuge", "crusher", "recycler", "quality-machine",
-    "mining-drill", "beacon", "other",
+    "mining-drill", "lab", "beacon", "other",
   },
 }

@@ -1,12 +1,19 @@
 ---------------------------------------------------------------------------------------------------
+Version: 1.7.4
+Date: 2026-12-08
+  Features:
+    - Suggests modules for empty slots that look forgotten, in machines and beacons.
+    - Rocket silos and labs get advice too.
+    - Beacons that reach silos, labs or machines without module slots are no longer skipped.
+---------------------------------------------------------------------------------------------------
 Version: 1.7.3
 Date: 2026-12-08
   Features:
-    - Warning on machines and beacons with productivity modules that do nothing: in a machine whose recipe gets nothing from productivity, or in a beacon whose machines all have such recipes.
+    - Warning on productivity modules that do nothing.
   Changes:
-    - Swaps that raise the output by less than 5% are no longer shown (was 1%). Saves still on 1% move to 5%; the "Minimum gain to show" setting still changes it.
+    - Swaps under 5% gain are no longer shown (was 1%).
   Bugfixes:
-    - Productivity no longer counts for recipes where it adds none of the products.
+    - Productivity no longer counts for recipes where it adds nothing.
 ---------------------------------------------------------------------------------------------------
 Version: 1.7.2
 Date: 2026-12-08
