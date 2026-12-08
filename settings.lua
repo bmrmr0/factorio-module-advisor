@@ -1,6 +1,6 @@
 data:extend({
   {type = "bool-setting", name = "msa-alt-mode-only", setting_type = "runtime-global", default_value = true, order = "a"},
-  {type = "double-setting", name = "msa-min-gain", setting_type = "runtime-global", default_value = 1, minimum_value = 0, order = "b"},
+  {type = "double-setting", name = "msa-min-gain", setting_type = "runtime-global", default_value = 5, minimum_value = 0, order = "b"},
   {type = "int-setting", name = "msa-pass-seconds", setting_type = "runtime-global", default_value = 5, minimum_value = 1, maximum_value = 120, order = "c"},
   {type = "string-setting", name = "msa-speed-module", setting_type = "runtime-global", default_value = "", allow_blank = true, order = "d"},
   {type = "string-setting", name = "msa-prod-module", setting_type = "runtime-global", default_value = "", allow_blank = true, order = "e"},

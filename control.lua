@@ -1117,12 +1117,24 @@ local function redraw_all()
 end
 
 script.on_init(function()
+  storage.min_gain_5 = true -- a new game starts on the 5% default
   read_settings()
   rescan()
   refresh_all_made() -- the mod added to a save: everything made before counts
 end)
 
 script.on_load(read_settings)
+
+--- 1.7.3 raised the default minimum gain to show from 1% to 5%. A save keeps the value it was
+--- made with, so one still at the old default moves to the new one, once.
+local function migrate_min_gain()
+  storage.min_gain_5 = true
+  if settings.global["msa-min-gain"].value == 1 then
+    settings.global["msa-min-gain"] = {value = 5}
+    read_settings()
+    redraw_all()
+  end
+end
 
 script.on_configuration_changed(function()
   read_settings()
@@ -2088,6 +2100,7 @@ remote.add_interface(MOD, {
 })
 
 script.on_event(defines.events.on_tick, function()
+  if not storage.min_gain_5 then migrate_min_gain() end
   -- queued checks first
   local pending = storage.queue
   if pending and next(pending) then

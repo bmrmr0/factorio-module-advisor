@@ -41,7 +41,7 @@ Module, beacon and quality effects are read from the game itself, so modded modu
 | Setting | Default | |
 |---|---|---|
 | Show only in alt mode | on | |
-| Minimum gain to show (%) | 1 | Smaller gains are not shown |
+| Minimum gain to show (%) | 5 | Smaller gains are not shown |
 | Seconds per full re-check | 5 | How long one background pass over all machines takes. Higher is lighter on UPS. |
 | Speed / Productivity module to suggest | (blank) | The only module of that kind to suggest. Blank picks whichever module you have made raises output most. |
 | Compare modules of the same kind | on | Off: only swaps between speed and productivity modules |

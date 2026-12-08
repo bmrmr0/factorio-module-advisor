@@ -3,6 +3,8 @@ Version: 1.7.3
 Date: 2026-12-08
   Features:
     - Warning on machines and beacons with productivity modules that do nothing: in a machine whose recipe gets nothing from productivity, or in a beacon whose machines all have such recipes.
+  Changes:
+    - Swaps that raise the output by less than 5% are no longer shown (was 1%). Saves still on 1% move to 5%; the "Minimum gain to show" setting still changes it.
   Bugfixes:
     - Productivity no longer counts for recipes where it adds none of the products.
 ---------------------------------------------------------------------------------------------------
