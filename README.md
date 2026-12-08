@@ -1,6 +1,6 @@
 # Module Swap Advisor
 
-A Factorio 2.1 mod that tells you when swapping modules would make a machine produce more items per second, and lets construction robots do the swaps for you. It compares speed modules with productivity modules, and modules of the same kind with each other (speed module 3 with an overclock module, for example). Machines and beacons both get advice.
+A Factorio 2.1 mod that tells you when swapping modules would make a machine produce more items per second, and lets construction robots do the swaps for you. It compares speed modules with productivity modules, and modules of the same kind with each other (speed module 3 with an overclock module, for example). A lower tier is only suggested where it costs less productivity: speed module 3 in place of an overclock module. Machines and beacons both get advice.
 
 Only modules your force has made are suggested, at the qualities it made them in. When a beacon is removed or research changes the numbers, the advice updates.
 
@@ -19,7 +19,7 @@ Only modules your force has made are suggested, at the qualities it made them in
   - clones
   - rebuilding a destroyed machine from its ghost
 - **Exclude whole machine types** in Mod settings → Map. Examples are recyclers, crushers, quality machines and cryogenic plants. Modded variants such as AMS machines and higher-tier recyclers are grouped with their base type.
-- **Beacons.** A beacon gets advice only when every machine it reaches would make more items per second. Productivity modules are only suggested for beacons that accept them (vanilla beacons don't). A beacon reaching something the mod doesn't check, such as a lab, gets no advice.
+- **Beacons.** A beacon gets advice only when every machine it reaches would make more items per second. Productivity modules are only suggested for beacons that accept them (vanilla beacons don't). A beacon reaching something the mod doesn't check, such as a lab, gets no advice. A beacon whose machines are all ignored or excluded is left alone too.
 - **Modules made.** The mod reads your force's production statistics, so any module made in an assembler or by hand counts. Modules sitting in a machine or beacon count too. When you add the mod to an existing save, everything made before counts.
 
 Overclock modules (e.g. from Cerys) count as speed modules.

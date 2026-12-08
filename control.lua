@@ -284,6 +284,23 @@ local function candidates(force, quality)
       end
     end
   end
+  -- a lower tier is only worth suggesting when it costs less productivity than every higher tier of
+  -- its kind, at its quality or better (speed module 3 next to overclocks); productivity module 1
+  -- or speed module 1 next to their tier 3 never is
+  local level = prototypes.quality
+  local kept = {}
+  for _, a in pairs(list) do
+    local outclassed = false
+    for _, b in pairs(list) do
+      if b.record.category == a.record.category and b.record.tier > a.record.tier
+          and level[b.quality].level >= level[a.quality].level and b.prod >= a.prod - 1e-9 then
+        outclassed = true
+        break
+      end
+    end
+    if not outclassed then table.insert(kept, a) end
+  end
+  list = kept
   candidate_cache[key] = list
   return list
 end
@@ -591,6 +608,17 @@ end
 --- what each group can be swapped for: {group, to, to_quality, ds, dp, x = 0}... Only modules the
 --- force has (see candidates) that `fits` lets in, and only those no other one beats on both speed
 --- and productivity (more of either never lowers the output).
+--- Within one kind a swap only goes up: a tier and quality at least as high. The one way down is
+--- from a speed module that costs productivity (an overclock) to one that costs less (speed
+--- module 3), at the same quality or better.
+local function same_kind_ok(from, from_quality, p_from, to, to_quality, p_to)
+  if from.category ~= to.category then return true end
+  local quality = prototypes.quality
+  local up = quality[to_quality].level >= quality[from_quality].level
+  if to.tier >= from.tier and up then return true end
+  return up and from.category == SPEED and p_from < -1e-9 and p_to > p_from + 1e-9
+end
+
 local function swap_options(entity, groups, fits)
   local options = {}
   for _, group in pairs(groups) do
@@ -598,7 +626,8 @@ local function swap_options(entity, groups, fits)
     local found = {}
     for _, candidate in pairs(candidates(entity.force, group.quality)) do
       if not (candidate.record == group.record and candidate.quality == group.quality)
-          and (cfg.same_kind or candidate.record.category ~= group.record.category) and fits(candidate.record) then
+          and (cfg.same_kind or candidate.record.category ~= group.record.category) and fits(candidate.record)
+          and same_kind_ok(group.record, group.quality, p_from, candidate.record, candidate.quality, candidate.prod) then
         local ds, dp = candidate.speed - s_from, candidate.prod - p_from
         if ds > 1e-9 or dp > 1e-9 then
           table.insert(found, {group = group, to = candidate.record.name, to_quality = candidate.quality, ds = ds, dp = dp, x = 0})
@@ -754,6 +783,17 @@ local function analyse_beacon(entity, record, plan)
   if not groups or #groups == 0 then return nil, nil end
   local receivers = entity.get_beacon_effect_receivers()
   if #receivers == 0 then return nil, "none" end
+  -- every machine it reaches is ignored (or excluded): the beacon is left alone too, without
+  -- ticking its own toggle
+  local all_ignored = true
+  for _, receiver in pairs(receivers) do
+    local r = receiver.unit_number and storage.records[receiver.unit_number]
+    if not (r and (storage.ignored[r.unit] or cfg.exclude[machine_info(receiver).family])) then
+      all_ignored = false
+      break
+    end
+  end
+  if all_ignored then return nil, "ignored" end
   -- what a module in this beacon gives a machine: its effect × the beacon's distribution
   -- effectivity (higher with quality) × the profile for the number of beacons reaching the machine
   local proto = entity.prototype
@@ -1379,6 +1419,11 @@ local function set_ignored(record, ignored)
     end
   end
   update(record)
+  -- its beacons may now reach only ignored machines, or not any more
+  local entity = record.entity
+  if entity.type ~= "beacon" then
+    for _, beacon in pairs(entity.get_beacons() or {}) do queue(beacon) end
+  end
 end
 
 --- Automatic swaps (per machine or beacon, panel toggle or planner right-drag): the advice is
