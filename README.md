@@ -20,6 +20,7 @@ Only modules your force has made are suggested, at the qualities it made them in
   - rebuilding a destroyed machine from its ghost
 - **Exclude whole machine types** in Mod settings → Map. Examples are recyclers, crushers, quality machines and cryogenic plants. Modded variants such as AMS machines and higher-tier recyclers are grouped with their base type.
 - **Beacons.** A beacon gets advice only when every machine it reaches would make more items per second. Productivity modules are only suggested for beacons that accept them (vanilla beacons don't). A beacon reaching something the mod doesn't check, such as a lab, gets no advice. A beacon whose machines are all ignored or excluded is left alone too.
+- **Wasted productivity modules.** A red "no effect" badge marks productivity modules that do nothing: in a machine whose recipe gets nothing from productivity (an item recycled into itself, module calibration), or in a beacon whose machines all have such recipes. If the machine also has a swap to suggest, the swap badge shows and the warning is only in the side panel.
 - **Modules made.** The mod reads your force's production statistics, so any module made in an assembler or by hand counts. Modules sitting in a machine or beacon count too. When you add the mod to an existing save, everything made before counts.
 
 Overclock modules (e.g. from Cerys) count as speed modules.

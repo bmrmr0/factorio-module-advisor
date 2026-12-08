@@ -17,6 +17,7 @@ local MIN_SPEED = -0.8
 local MADE_REFRESH = 600 -- ticks between two reads of the production statistics
 local TO_PROD_COLOR = {r = 0.35, g = 1, b = 0.35}
 local TO_SPEED_COLOR = {r = 1, g = 0.7, b = 0.2}
+local WARN_COLOR = {r = 1, g = 0.3, b = 0.25}
 local RESEARCH_REFRESH = 3600 -- ticks; research bonuses are also refreshed on research events
 local USE_WINDOW = 600  -- ticks of crafting behind one measurement of how busy a machine is
 local BOTTLENECK = 0.97 -- busier than this: the machine's own speed limits its output
@@ -128,12 +129,22 @@ local function recipe_info(name)
   local info = recipe_cache[name]
   if info == nil then
     local proto = prototypes.recipe[name]
+    -- productivity adds nothing when every product is ignored by it (an item recycled into itself,
+    -- module calibration)
+    local no_gain = proto ~= nil and #proto.products > 0
+    for _, product in pairs(proto and proto.products or {}) do
+      if (product.ignored_by_productivity or 0) < (product.amount or product.amount_max or 0) then
+        no_gain = false
+        break
+      end
+    end
     info = proto and {
       name = name,
       max_prod = proto.maximum_productivity or math.huge,
       energy = proto.energy,
       cats = proto.allowed_module_categories,
       effects = proto.allowed_effects,
+      no_prod_gain = no_gain,
     } or false
     recipe_cache[name] = info
   end
@@ -185,6 +196,7 @@ end
 local function effect_works(effect, machine, recipe)
   if machine.effects and not machine.effects[effect] then return false end
   if recipe and recipe.effects and not recipe.effects[effect] then return false end
+  if recipe and effect == PROD and recipe.no_prod_gain then return false end
   return true
 end
 
@@ -865,6 +877,53 @@ local function advise(entity, machine, record, plan)
   return analyse(entity, machine, record)
 end
 
+--- productivity modules in its slots: how many, and the name of one of them
+local function prod_modules(entity)
+  local inventory = entity.get_module_inventory()
+  if not inventory then return 0, nil end
+  local count, item = 0, nil
+  for _, stack in pairs(inventory.get_contents()) do
+    local proto = prototypes.item[stack.name]
+    local effects = proto and proto.module_effects
+    if effects and (effects.productivity or 0) > 0 then
+      count = count + stack.count
+      item = item or stack.name
+    end
+  end
+  return count, item
+end
+
+--- why productivity does nothing on a machine: its recipe's name, true for the machine itself, nil
+--- when it works (or the machine has no recipe)
+local function prod_blocked(entity)
+  if not CRAFTER[entity.type] then return nil end
+  local machine = machine_info(entity)
+  if not effect_works(PROD, machine, nil) then return true end
+  if entity.type == "mining-drill" then return nil end
+  local name = recipe_name_of(entity)
+  local recipe = name and recipe_info(name)
+  if recipe and not effect_works(PROD, machine, recipe) then return name end
+  return nil
+end
+
+--- productivity modules that do nothing: in a machine whose recipe doesn't allow productivity, or
+--- in a beacon whose machines all have such recipes. {count, item, recipe = name or nil, beacon} or nil
+local function wasted_prod(entity)
+  local count, item = prod_modules(entity)
+  if count == 0 then return nil end
+  if entity.type == "beacon" then
+    local receivers = entity.get_beacon_effect_receivers()
+    if #receivers == 0 then return nil end
+    for _, receiver in pairs(receivers) do
+      if not prod_blocked(receiver) then return nil end
+    end
+    return {count = count, item = item, beacon = true}
+  end
+  local blocked = prod_blocked(entity)
+  if not blocked then return nil end
+  return {count = count, item = item, recipe = blocked ~= true and blocked or nil}
+end
+
 ---------------------------------------------------------------- overlay
 
 local function label(result)
@@ -892,7 +951,7 @@ end
 
 --- a dark badge at the top edge: "3× [module] +25%" per swap kind, or "swap requested".
 --- Narrow machines (crushers, modded 1-2 tile machines) get a smaller badge so neighbours don't overlap.
-local function draw_badge(record, machine, result)
+local function draw_badge(record, machine, result, warn)
   local entity = record.entity
   local objects = {}
   local common = {surface = entity.surface, forces = {entity.force}, only_in_alt_mode = cfg.alt_only}
@@ -904,6 +963,8 @@ local function draw_badge(record, machine, result)
   local width, color
   if result then
     width, color = #result.swaps * 1.45 + 1.4, result.to_prod and TO_PROD_COLOR or TO_SPEED_COLOR
+  elseif warn then
+    width, color = 3.7, WARN_COLOR
   else
     width, color = 2.9, PENDING_COLOR
   end
@@ -919,7 +980,13 @@ local function draw_badge(record, machine, result)
   add("draw_sprite", {sprite = "utility/white_square", tint = BADGE_BACKGROUND, target = at(0, 0),
     x_scale = width * k * WHITE_SQUARE_SCALE, y_scale = 0.72 * k * WHITE_SQUARE_SCALE, render_layer = "arrow"})
   add("draw_rectangle", {color = color, width = 2, left_top = at(-half, -0.36), right_bottom = at(half, 0.36)})
-  if not result then
+  if warn then
+    -- "⚠ [module] no effect": productivity modules that do nothing here
+    add("draw_sprite", {sprite = "utility/warning_icon", target = at(-half + 0.45, 0), x_scale = 0.5 * k, y_scale = 0.5 * k, render_layer = "cursor"})
+    add("draw_sprite", {sprite = "item/" .. warn.item, target = at(-half + 1.25, 0), x_scale = 0.55 * k, y_scale = 0.55 * k, render_layer = "cursor"})
+    add("draw_text", {text = {"msa.no-effect"}, target = at(-half + 2.7, 0), color = color, scale = k,
+      font = "default-bold", alignment = "center", vertical_alignment = "middle"})
+  elseif not result then
     add("draw_text", {text = {"msa.pending"}, target = at(0, 0), color = color, scale = k,
       font = "default-bold", alignment = "center", vertical_alignment = "middle"})
   else
@@ -951,7 +1018,7 @@ local auto_request -- set below the swap planner: requests the swap of an automa
 local function update(record)
   local entity = record.entity
   local machine = machine_info(entity)
-  local sig, result
+  local sig, result, warn
   -- machines are measured even when ignored or excluded: beacons that reach them need to know
   if entity.type ~= "beacon" then measure(record, entity) end
   if skip_reason(record, machine) then
@@ -959,8 +1026,17 @@ local function update(record)
   elseif pending_proxy(record) then
     sig = "pending"
   else
-    result = advise(entity, machine, record)
-    if result and result.gain >= cfg.min_gain then sig = label(result) else result = nil end
+    local reason
+    result, reason = advise(entity, machine, record)
+    if result and result.gain >= cfg.min_gain then
+      sig = label(result)
+    else
+      result = nil
+      -- no swap to show: warn about productivity modules that do nothing (not on a beacon left
+      -- alone because its machines are all ignored)
+      warn = reason ~= "ignored" and wasted_prod(entity) or nil
+      if warn then sig = "warn:" .. warn.count .. ":" .. warn.item end
+    end
   end
   if result and storage.auto[record.unit] then
     if auto_request(record, result) then return end -- requested: that drew the "swap requested" badge
@@ -972,7 +1048,7 @@ local function update(record)
   destroy_renders(record)
   record.sig = sig
   record.to_prod = result ~= nil and result.to_prod
-  if sig then draw_badge(record, machine, result) end
+  if sig then draw_badge(record, machine, result, warn) end
 end
 
 ---------------------------------------------------------------- tracking
@@ -1522,7 +1598,7 @@ local function outline_color(record, mode)
   if mode == MODE.alt_select then return pending_proxy(record) and CANCEL_COLOR or nil end
   if mode == MODE.reverse_select then return not storage.auto[record.unit] and AUTO_ON_COLOR or nil end
   if mode == MODE.alt_reverse_select then return storage.auto[record.unit] and AUTO_OFF_COLOR or nil end
-  if record.sig == nil or record.sig == "pending" then return nil end
+  if record.sig == nil or record.sig == "pending" or record.sig:sub(1, 5) == "warn:" then return nil end
   return record.to_prod and TO_PROD_COLOR or TO_SPEED_COLOR
 end
 
@@ -1686,6 +1762,7 @@ local function panel_state(player, entity)
       measuring = capacity_of(entity) ~= nil and (UNPOWERED[entity.status] and "power" or true)
     end
   end
+  local warn = wasted_prod(entity)
   local auto = storage.auto[record.unit] == true
   local auto_note, auto_wait = auto and result and record.auto_note or nil, nil
   if auto_note == "steady" then
@@ -1694,14 +1771,15 @@ local function panel_state(player, entity)
     auto_wait = math.max(0, math.ceil(cfg.auto_cooldown - (game.tick - (record.auto_last or game.tick)) / 60))
   end
   local parts = {pending and "p" or "-", skip or "-", measuring and tostring(measuring) or "-", use and string.format("%.0f", use * 100) or "-",
-    output_held(record) and "o" or "-", reason or "-", auto and "a" or "-", auto_note or "-", auto_wait or "-"}
+    output_held(record) and "o" or "-", reason or "-", auto and "a" or "-", auto_note or "-", auto_wait or "-",
+    warn and (warn.count .. ":" .. (warn.recipe or "-")) or "-"}
   if result then
     table.insert(parts, label(result))
     for _, swap in pairs(result.swaps) do table.insert(parts, have_count(player, swap)) end
   end
   return {record = record, pending = pending, result = result, skip = skip, use = use, measuring = measuring,
     output = use ~= nil and output_held(record), beacon = beacon, reason = reason, auto = auto, auto_note = auto_note,
-    auto_wait = auto_wait, sig = table.concat(parts, "|")}
+    auto_wait = auto_wait, warn = warn, sig = table.concat(parts, "|")}
 end
 
 local function fill_panel(player, frame, entity, state)
@@ -1716,6 +1794,18 @@ local function fill_panel(player, frame, entity, state)
   inner.add{type = "checkbox", name = "msa_ignore", caption = {state.beacon and "msa.panel-ignore-beacon" or "msa.panel-ignore"},
     tooltip = {"msa.panel-ignore-tip"}, state = state.skip == "ignored"}
   inner.add{type = "checkbox", name = "msa_auto", caption = {"msa.panel-auto"}, tooltip = {"msa.panel-auto-tip"}, state = state.auto}
+  local warn = state.warn
+  if warn then
+    local text
+    if warn.beacon then
+      text = {"msa.panel-beacon-prod-wasted", warn.count}
+    elseif warn.recipe then
+      text = {"msa.panel-prod-wasted", {"", "[recipe=" .. warn.recipe .. "] ", prototypes.recipe[warn.recipe].localised_name}, warn.count}
+    else
+      text = {"msa.panel-prod-wasted-machine", warn.count}
+    end
+    line(text).style.font_color = WARN_COLOR
+  end
   if state.skip == "ignored" then
     line({"msa.panel-ignored"})
     return
@@ -1976,18 +2066,19 @@ remote.add_interface(MOD, {
     -- use: share of its capacity its inputs (or output) let the machine use; nil when it is the
     -- bottleneck or not measured yet (measured = false). supply: crafts per second it gets to do,
     -- capacity: crafts per second it could do, output_held: held back by a backed-up output,
-    -- advice: what the badge shows (nil for none)
+    -- advice: what the badge shows (nil for none), wasted_prod: productivity modules that do nothing
+    -- here ({count, item, recipe, beacon}, nil for none)
     local auto = storage.auto[record.unit] == true
     if entity.type == "beacon" then
       local advice, reason = analyse_beacon(entity, record)
       return {family = machine.family, skip = skip_reason(record, machine), pending = pending_proxy(record) ~= nil,
-        reason = reason, advice = advice, auto = auto, auto_note = record.auto_note}
+        reason = reason, advice = advice, auto = auto, auto_note = record.auto_note, wasted_prod = wasted_prod(entity)}
     end
     return {family = machine.family, skip = skip_reason(record, machine), pending = pending_proxy(record) ~= nil,
       auto = auto, auto_note = record.auto_note,
       measured = record.measured == true, use = record.measured and supply_share(record, entity) or nil,
       supply = record.supply, capacity = capacity_of(entity), output_held = output_held(record),
-      advice = analyse(entity, machine, record)}
+      advice = analyse(entity, machine, record), wasted_prod = wasted_prod(entity)}
   end,
   -- modules the force counts as made: {name -> {quality -> true}}
   made_modules = function(force)

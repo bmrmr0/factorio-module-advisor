@@ -1,4 +1,11 @@
 ---------------------------------------------------------------------------------------------------
+Version: 1.7.3
+Date: 2026-12-08
+  Features:
+    - Warning on machines and beacons with productivity modules that do nothing: in a machine whose recipe gets nothing from productivity, or in a beacon whose machines all have such recipes.
+  Bugfixes:
+    - Productivity no longer counts for recipes where it adds none of the products.
+---------------------------------------------------------------------------------------------------
 Version: 1.7.2
 Date: 2026-12-08
   Changes:
